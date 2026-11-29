@@ -93,18 +93,12 @@ def load_registry(registry_path: Path) -> dict:
     return agents
 
 
-def sync(
-    db_path: Path = DEFAULT_DB_PATH,
-    registry_path: Path = DEFAULT_REGISTRY_PATH,
-    dry_run: bool = False,
-) -> int:
-    """Upsert all agents from registry into episodic.db. Returns count of upserted rows."""
+def agent_rows(registry_path: Path = DEFAULT_REGISTRY_PATH) -> list[dict]:
+    """Rows the agents table should hold for this registry (raises on a malformed one)."""
     agents = load_registry(registry_path)
     now = datetime.now(timezone.utc).isoformat()
-
-    rows = []
-    for agent_id, entry in agents.items():
-        row = {
+    return [
+        {
             "agent_id": agent_id,
             "claude_name": entry.get("claude_name", agent_id),
             "file_path": entry.get("file", ""),
@@ -121,7 +115,28 @@ def sync(
             "human_invocable": _bool_to_int(entry.get("human_invocable", False)),
             "synced_at": now,
         }
-        rows.append(row)
+        for agent_id, entry in agents.items()
+    ]
+
+
+def upsert_agents(conn: sqlite3.Connection, rows: list[dict]) -> None:
+    """Upsert rows on a caller-owned connection; the caller commits."""
+    conn.execute(CREATE_AGENTS_TABLE)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(agents)")}
+    if "model_profile" not in columns:
+        conn.execute(
+            "ALTER TABLE agents ADD COLUMN model_profile TEXT NOT NULL DEFAULT 'auto'"
+        )
+    conn.executemany(UPSERT_AGENT, rows)
+
+
+def sync(
+    db_path: Path = DEFAULT_DB_PATH,
+    registry_path: Path = DEFAULT_REGISTRY_PATH,
+    dry_run: bool = False,
+) -> int:
+    """Upsert all agents from registry into episodic.db. Returns count of upserted rows."""
+    rows = agent_rows(registry_path)
 
     if dry_run:
         print(f"[dry-run] Would upsert {len(rows)} agent(s) into {db_path}")
@@ -133,13 +148,7 @@ def sync(
     conn = sqlite3.connect(str(db_path))
     conn.execute("PRAGMA journal_mode=WAL")
     try:
-        conn.execute(CREATE_AGENTS_TABLE)
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(agents)")}
-        if "model_profile" not in columns:
-            conn.execute(
-                "ALTER TABLE agents ADD COLUMN model_profile TEXT NOT NULL DEFAULT 'auto'"
-            )
-        conn.executemany(UPSERT_AGENT, rows)
+        upsert_agents(conn, rows)
         conn.commit()
     finally:
         conn.close()

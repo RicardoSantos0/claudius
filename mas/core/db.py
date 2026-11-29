@@ -58,6 +58,9 @@ __all__ = [
     "format_events_for_prompt",
     "upsert_shared_state",
     "get_shared_state",
+    "get_shared_state_row",
+    "commit_shared_state",
+    "record_render_hash",
     "migrate_sqlite_to_postgres",
 ]
 
@@ -265,6 +268,10 @@ def query_token_usage(
             "cached_input_tokens": cached_input,
             "cache_creation_input_tokens": cache_creation_input,
             "billable_input_tokens": billable_input,
+            # Derived, not provider-reported: prompt - cached - cache creation.
+            "derived_uncached_input_tokens": max(
+                0, total_prompt - cached_input - cache_creation_input
+            ),
             "preview_estimates": len(preview_rows),
             "preview_prompt_tokens": preview_prompt_tokens,
         }
@@ -276,6 +283,7 @@ def query_token_usage(
             "cached_input_tokens": 0,
             "cache_creation_input_tokens": 0,
             "billable_input_tokens": 0,
+            "derived_uncached_input_tokens": 0,
             "preview_estimates": 0,
             "preview_prompt_tokens": 0,
         }
@@ -296,6 +304,8 @@ def record_manual_tokens(
     model: str | None = None,
     provider_request_id: str | None = None,
     stable_prefix_sha256: str | None = None,
+    confirm_large_note: str | None = None,
+    conn=None,
 ) -> str:
     """Record manual-mode (Claude Code) token usage as an agent_call event.
 
@@ -342,6 +352,8 @@ def record_manual_tokens(
     ):
         if safe.get(key) is not None:
             payload[key] = safe[key]
+    if confirm_large_note:
+        payload["confirm_large_note"] = confirm_large_note
     return append_event(
         project_id=project_id,
         agent_id=agent_id,
@@ -350,6 +362,7 @@ def record_manual_tokens(
         result_shape=f"tokens={tokens_total}",
         payload=payload,
         db_path=_effective_db_path(db_path),
+        conn=conn,
     )
 
 
@@ -508,17 +521,46 @@ def upsert_shared_state(project_id: str, state: dict, db_path: Path | None = Non
         _sqlite_upsert(resolved_url, project_id, state)
 
 
-def get_shared_state(project_id: str, db_path: Path | None = None) -> dict | None:
+def _shared_state_adapter(db_path: Path | None):
+    """The adapter module and URL for the configured backend."""
     resolved_url = _resolved_db_url(db_path)
     if postgres_store.is_postgres_url(resolved_url):
-        return postgres_store.get_shared_state(resolved_url, project_id)
-    try:
-        from core.adapters.sqlite_shared_state import get_shared_state as _sqlite_get
-    except Exception:
-        _sqlite_get = None
-    if _sqlite_get:
-        return _sqlite_get(resolved_url, project_id)
-    return None
+        return postgres_store, resolved_url
+    from core.adapters import sqlite_shared_state
+    return sqlite_shared_state, resolved_url
+
+
+def get_shared_state(project_id: str, db_path: Path | None = None) -> dict | None:
+    row = get_shared_state_row(project_id, db_path)
+    return row["state"] if row else None
+
+
+def get_shared_state_row(project_id: str, db_path: Path | None = None) -> dict | None:
+    """State, version and render hash for a project; None when there is no row."""
+    adapter, url = _shared_state_adapter(db_path)
+    return adapter.get_shared_state_row(url, project_id)
+
+
+def commit_shared_state(project_id: str, state: dict,
+                        event: dict | list[dict] | None = None,
+                        expected_version: int | None = None, adopt: bool = False,
+                        db_path: Path | None = None, extra=None) -> int | None:
+    """One transaction for the state row and its events; None for an unmigrated project.
+
+    ``event`` is a dict (or list of dicts) of append_event keywords (agent_id,
+    action_type, intent, result_shape, payload); ``extra(conn)`` writes more rows
+    on the same connection. Raises StateCommitError when a migrated commit fails.
+    """
+    adapter, url = _shared_state_adapter(db_path)
+    return adapter.commit_state(
+        url, project_id, state, event, expected_version, adopt, extra
+    )
+
+
+def record_render_hash(project_id: str, version: int, render_hash: str,
+                       db_path: Path | None = None) -> None:
+    adapter, url = _shared_state_adapter(db_path)
+    adapter.record_render_hash(url, project_id, version, render_hash)
 
 
 def migrate_sqlite_to_postgres(sqlite_path: Path, postgres_url: str) -> dict:
@@ -564,13 +606,21 @@ def migrate_sqlite_to_postgres(sqlite_path: Path, postgres_url: str) -> dict:
                 stats["route_telemetry"] += 1
 
         if "shared_states" in tables:
-            rows = conn.execute("SELECT project_id, state FROM shared_states").fetchall()
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(shared_states)")}
+            extra = [c for c in ("version", "render_hash") if c in columns]
+            rows = conn.execute(
+                "SELECT project_id, state" + "".join(f", {c}" for c in extra)
+                + " FROM shared_states"
+            ).fetchall()
             for row in rows:
                 try:
                     state = _json.loads(row["state"] or "{}")
                 except Exception:
                     state = {}
-                postgres_store.upsert_shared_state(postgres_url, row["project_id"], state)
+                postgres_store.upsert_shared_state(
+                    postgres_url, row["project_id"], state,
+                    **{c: row[c] for c in extra},
+                )
                 stats["shared_states"] += 1
 
         if "agent_graph" in tables:

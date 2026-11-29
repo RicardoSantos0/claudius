@@ -95,10 +95,42 @@ def emit_metric(sample: MetricSample, db_url: str | None = None) -> None:
             result_shape="metric",
             payload=payload,
             db_url=db_url,
+            dispatch_id=(sample.details or {}).get("dispatch_id") or None,
         )
     except Exception:
         # Non-fatal by design; file-based audit log still captures the sample.
         pass
+
+
+def sample_call(
+    operation: str,
+    *,
+    project_id: str,
+    actor: str,
+    started: float,
+    correlation_id: str = "",
+    details: dict[str, Any] | None = None,
+    db_url: str | None = None,
+) -> None:
+    """Emit one successful sample for a call that began at ``perf_counter() == started``.
+
+    Manual surfaces never run the engine's own timers, so ingest and log-tokens
+    sample here; `mas_observability_recent` then has data for them. Callers emit
+    only after the work committed, so a refused call leaves no sample.
+    """
+    emit_metric(
+        MetricSample(
+            operation=operation,
+            project_id=project_id,
+            correlation_id=correlation_id,
+            actor=actor,
+            success=True,
+            duration_ms=round((perf_counter() - started) * 1000.0, 3),
+            timestamp=_utc_now_iso(),
+            details=details or {},
+        ),
+        db_url=db_url,
+    )
 
 
 @contextmanager

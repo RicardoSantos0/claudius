@@ -17,7 +17,7 @@ import os
 import json
 import datetime
 from pathlib import Path
-from typing import Dict, Any, Iterable, Tuple
+from typing import Dict, Iterable, Tuple
 
 from core.config import REPO_ROOT, load_config
 from core.utils.log_helpers import _get_connection, DB_PATH

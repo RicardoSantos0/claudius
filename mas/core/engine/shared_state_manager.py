@@ -18,29 +18,32 @@ Usage as CLI:
     uv run python core/shared_state_manager.py show --project-id proj-001
 """
 
+import copy
+import hashlib
+import os
 import re
 import sys
 import json
 import logging
 import shutil
 import argparse
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from core.adapters.sqlite_shared_state import StateCommitError
 from core.paths import mas_root
-ROOT = mas_root()
-
 from core.engine.access_control import (
-    ACCESS_CONTROL, is_authorized, get_mode, get_mutability,
-    requires_append_only, is_immutable, is_immutable_after_approval,
-    SYSTEM, ANY_AGENT,
+    ACCESS_CONTROL, is_authorized, suggest_canonical_path, requires_append_only, is_immutable, is_immutable_after_approval,
+    SYSTEM,
 )
 from core.engine.audit_logger import AuditLogger, get_logger
 
+ROOT = mas_root()
 logger = logging.getLogger(__name__)
 
 
@@ -85,6 +88,39 @@ def _acceptance_matches(entry: Any, key: str) -> bool:
     return False
 
 
+def _apply_supersession(state: dict, decision: dict) -> str | None:
+    """Update the criteria a decision's ``supersedes_acceptance`` names, in ``state``.
+
+    An entry is a criterion id (superseded in whole) or ``{"id", "remainder"}``
+    (partial: the remainder is what is still owed). Only status, superseded_by
+    and remainder change; the criterion text and its ``met`` flag keep their
+    history. Returns an error reason, leaving ``state`` untouched, when an id
+    matches no criterion; None when applied or when the decision carries none.
+    """
+    named = decision.get("supersedes_acceptance")
+    if not named:
+        return None
+    criteria = state.get("project_definition", {}).get("acceptance_criteria")
+    if not isinstance(criteria, list):
+        return "supersedes_acceptance_without_criteria"
+    updates = []
+    for entry in [named] if isinstance(named, (str, dict)) else named:
+        key = entry.get("id") if isinstance(entry, dict) else entry
+        match = next((c for c in criteria if _acceptance_matches(c, str(key))), None)
+        if match is None:
+            return f"supersedes_unknown_criterion:{key}"
+        remainder = entry.get("remainder") if isinstance(entry, dict) else None
+        updates.append((match, remainder))
+    by = _decision_ident(decision)
+    for criterion, remainder in updates:
+        criterion["superseded_by"] = by
+        if remainder:
+            criterion["status"], criterion["remainder"] = "partial", remainder
+        else:
+            criterion["status"] = "superseded"
+    return None
+
+
 # field_path -> function returning an item's identity key. append() rejects an item
 # whose key already exists in the list, so a keyed record (an acceptance criterion) is
 # updated in place rather than silently duplicated.
@@ -110,6 +146,21 @@ class NoAliasDumper(yaml.SafeDumper):
 def dump_yaml(data: Any, stream=None, **kwargs: Any):
     """yaml.dump with NoAliasDumper; every state and decision-log write uses it."""
     return yaml.dump(data, stream, Dumper=NoAliasDumper, **kwargs)
+
+
+def _atomic_dump_yaml(path: Path, data: Any, **kwargs: Any) -> None:
+    """Write YAML to a temp file in the same folder, then os.replace it into place.
+
+    A failed write leaves the old file intact and removes the temp file.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            dump_yaml(data, f, **kwargs)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _decision_ident(decision: Any) -> Any:
@@ -275,6 +326,16 @@ def create_initial_state(project_id: str, request_id: str,
 
 # --- MAIN CLASS ---
 
+@dataclass
+class _Stage:
+    """Saves, events and extra writes gathered for one migrated commit."""
+
+    state: dict | None = None
+    events: list = field(default_factory=list)
+    extras: list = field(default_factory=list)
+    after: list = field(default_factory=list)
+
+
 class SharedStateManager:
     """
     Manages shared state for a single project.
@@ -296,6 +357,14 @@ class SharedStateManager:
             self.project_dir = self.projects_root / project_id
         self.state_path = self.project_dir / "shared_state.yaml"
         self.logger = audit_logger or get_logger()
+        # Row version from the last SQL load; a migrated commit must still match it.
+        self._version: int | None = None
+        # Render hash recorded on that row; the files on disk must still match it.
+        self._render_hash: str | None = None
+        self.adopted_copies: list[Path] = []
+        # Handover and import set this False after doing their own owner check.
+        self.enforce_owner = True
+        self._stage: _Stage | None = None
 
     # --- LIFECYCLE ---
 
@@ -313,12 +382,26 @@ class SharedStateManager:
             )
 
     def exists(self) -> bool:
-        return self.state_path.exists()
+        return self.state_path.exists() or self._migrated_row() is not None
+
+    def _migrated_row(self) -> dict | None:
+        """The SQL row when this project is migrated (has a render hash), else None."""
+        try:
+            from core.db import get_shared_state_row
+            row = get_shared_state_row(self.project_id)
+        except Exception as exc:
+            logger.debug("shared-state row lookup failed, treating as unmigrated: %s", exc)
+            return None
+        return row if row and row["render_hash"] is not None else None
 
     # --- READ ---
 
     def load(self) -> dict:
-        """Load and return the current shared state from disk."""
+        """Load the shared state: from SQL for a migrated project, else from disk."""
+        if self._stage is not None and self._stage.state is not None:
+            return copy.deepcopy(self._stage.state)
+        self._version = None
+        self._render_hash = None
         try:
             from core.runtime_config import get_database_backend
             backend = get_database_backend()
@@ -335,6 +418,11 @@ class SharedStateManager:
                     return state
         except Exception as exc:
             logger.debug("postgres-backend load skipped, falling back to file: %s", exc)
+        row = self._migrated_row()
+        if row is not None:
+            self._version = row["version"]
+            self._render_hash = row["render_hash"]
+            return row["state"]
         with open(self.state_path, "r", encoding="utf-8") as f:
             return yaml.safe_load(f)
 
@@ -368,6 +456,9 @@ class SharedStateManager:
 
         # 1. Check authorization
         if not is_authorized(agent_id, field_path):
+            rejected = self._reject_unknown_path(state, agent_id, field_path)
+            if rejected is not None:
+                return rejected
             reason = "unauthorized_write"
             self._record_violation(state, agent_id, field_path, reason)
             self.logger.log_violation(agent_id, field_path, self.project_id, reason)
@@ -416,7 +507,10 @@ class SharedStateManager:
             state[section] = {}
         state[section][field] = value
         state["core_identity"]["updated_at"] = datetime.now(timezone.utc).isoformat()
-        self._save(state)
+        try:
+            self._save(state)
+        except StateCommitError as exc:
+            return WriteResult(False, "state_commit_failed", str(exc))
         self.logger.log_write(agent_id, field_path, self.project_id, True)
 
         # 6. Checkpoint after phase transitions
@@ -500,6 +594,9 @@ class SharedStateManager:
 
         # 1. Check authorization
         if not is_authorized(agent_id, field_path):
+            rejected = self._reject_unknown_path(state, agent_id, field_path)
+            if rejected is not None:
+                return rejected
             reason = "unauthorized_write"
             self._record_violation(state, agent_id, field_path, reason)
             self.logger.log_violation(agent_id, field_path, self.project_id, reason)
@@ -541,20 +638,41 @@ class SharedStateManager:
         if is_decision and isinstance(item, dict) and not _decision_ident(item):
             item = {"decision_id": self._next_decision_id(current), **item}
 
+        # prop-008: a decision that supersedes criteria updates them in this same
+        # write, so the row, the decision_recorded event and the criteria commit
+        # together. The decision write was authorized above; the criteria change
+        # is its consequence, so no write right on acceptance_criteria is granted
+        # (and only status, superseded_by and remainder can change).
+        prior_criteria = copy.deepcopy(
+            state.get("project_definition", {}).get("acceptance_criteria"))
+        if is_decision and isinstance(item, dict):
+            error = _apply_supersession(state, item)
+            if error:
+                return WriteResult(False, error)
+
         current.append(item)
         state[section][field] = current
         state["core_identity"]["updated_at"] = datetime.now(timezone.utc).isoformat()
-        self._save(state)
+        try:
+            in_transaction = self._save(
+                state, self._decision_event(agent_id, item, state) if is_decision else None
+            )
+        except StateCommitError as exc:
+            return WriteResult(False, "state_commit_failed", str(exc))
         self.logger.log_write(agent_id, field_path, self.project_id, True)
 
         # Write-through (prop-014): the decision file and the event ledger change
         # in the same call, so no store waits for a snapshot or a `mas sync`.
-        if is_decision:
+        # A migrated project already committed the event with the row and
+        # rendered the decision file.
+        if is_decision and not in_transaction:
             try:
                 self._flush_decisions_to_disk()
             except Exception:
                 # Both stores change or neither: undo the appended entry, re-raise.
                 current.pop()
+                if prior_criteria is not None:
+                    state["project_definition"]["acceptance_criteria"] = prior_criteria
                 self._save(state)
                 raise
             self._record_decision_event(agent_id, item, state)
@@ -625,6 +743,19 @@ class SharedStateManager:
         }
         return entry, self.append(agent_id, "decisions", "decision_log", entry)
 
+    def _decision_event(self, agent_id: str, decision: Any, state: dict) -> dict:
+        """The decision_recorded event, under the key `mas sync` uses, as append_event keywords."""
+        from core.engine.state_reconciler import _decision_key
+
+        payload = {"reconcile_key": _decision_key(decision), "decision": decision,
+                   "actor": agent_id}
+        phase = state.get("core_identity", {}).get("current_phase")
+        if phase is not None:
+            payload["phase"] = phase
+        return {"agent_id": agent_id, "action_type": "decision_recorded",
+                "intent": f"Decision {_decision_ident(decision) or '(unidentified)'}",
+                "payload": payload}
+
     def _record_decision_event(self, agent_id: str, decision: Any, state: dict) -> None:
         """Append decision_recorded under the key `mas sync` uses, so sync adds none."""
         try:
@@ -673,6 +804,7 @@ class SharedStateManager:
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         total_tokens: int = 0,
+        cached_input_tokens: int = 0,
     ) -> None:
         """Add estimated token usage to communication counters.
 
@@ -691,19 +823,23 @@ class SharedStateManager:
             total = prompt + completion
             if total <= 0:
                 total = max(0, int(total_tokens or 0))
-            if total <= 0:
+            cached = max(0, int(cached_input_tokens or 0))
+            if total <= 0 and cached <= 0:
                 return
 
             state = self.load()
             comm = state.setdefault("communication", {})
-            comm["total_tokens_used"] = int(comm.get("total_tokens_used", 0) or 0) + total
+            if total > 0:
+                comm["total_tokens_used"] = int(comm.get("total_tokens_used", 0) or 0) + total
 
-            by_agent = comm.setdefault("tokens_by_agent", {})
-            by_agent[agent_id] = int(by_agent.get(agent_id, 0) or 0) + total
+                by_agent = comm.setdefault("tokens_by_agent", {})
+                by_agent[agent_id] = int(by_agent.get(agent_id, 0) or 0) + total
 
-            by_phase = comm.setdefault("tokens_by_phase", {})
-            phase_key = phase or "unknown"
-            by_phase[phase_key] = int(by_phase.get(phase_key, 0) or 0) + total
+                by_phase = comm.setdefault("tokens_by_phase", {})
+                phase_key = phase or "unknown"
+                by_phase[phase_key] = int(by_phase.get(phase_key, 0) or 0) + total
+            if cached > 0:
+                comm["cached_input_tokens"] = int(comm.get("cached_input_tokens", 0) or 0) + cached
 
             state["core_identity"]["updated_at"] = datetime.now(timezone.utc).isoformat()
             self._save(state)
@@ -787,13 +923,15 @@ class SharedStateManager:
     def snapshot(self, phase: str) -> Path:
         """Save a copy of current state as a phase snapshot."""
         self._flush_decisions_to_disk()
+        if self._version is not None and not self.state_path.exists():
+            self._render(self.load(), self._version)
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
         snap_path = self.project_dir / f"shared_state_snapshot_{phase}_{ts}.yaml"
         shutil.copy2(self.state_path, snap_path)
         self.logger.log_phase_transition(self.project_id, "current", phase)
         return snap_path
 
-    def _flush_decisions_to_disk(self) -> None:
+    def _flush_decisions_to_disk(self, state: dict | None = None) -> None:
         """Auto-flush all decisions from shared_state to decisions/decision_log.yaml.
 
         File shape contract (ip-001 / proj-YYYYMMDD-NNN): a flat YAML list of
@@ -805,7 +943,7 @@ class SharedStateManager:
         produce invalid multi-document YAML).
         """
         try:
-            state = self.load()
+            state = state if state is not None else self.load()
         except Exception:
             return
         decisions = state.get("decisions", {}).get("decision_log", [])
@@ -837,8 +975,8 @@ class SharedStateManager:
         ]
         if new_entries:
             merged = list(existing) + new_entries
-            with open(log_path, "w", encoding="utf-8") as f:
-                dump_yaml(merged, f, default_flow_style=False)
+            self._assert_store_clear()
+            _atomic_dump_yaml(log_path, merged, default_flow_style=False)
 
     def cleanup_snapshots(self, keep_latest: int = 0, force: bool = False) -> list[Path]:
         """Delete shared_state_snapshot_*.yaml files for this project.
@@ -886,6 +1024,30 @@ class SharedStateManager:
         except Exception as exc:
             logger.debug("violation-record state save failed (audit still recorded): %s", exc)
 
+    def _reject_unknown_path(self, state: dict, agent_id: str,
+                             field_path: str) -> WriteResult | None:
+        """Reject a write to a non-existent path that names a canonical field.
+
+        Recorded in _meta.path_errors, not governance_violations (prop-006); the
+        record goes through _save like a violation. None when no suggestion fits.
+        """
+        suggestion = suggest_canonical_path(agent_id, field_path)
+        if suggestion is None:
+            return None
+        state.setdefault("_meta", {}).setdefault("path_errors", []).append({
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "agent_id": agent_id,
+            "field_path": field_path,
+            "suggestion": suggestion,
+        })
+        try:
+            self._save(state)
+        except Exception as exc:
+            logger.debug("path-error state save failed: %s", exc)
+        return WriteResult(
+            False, "unknown_field_path",
+            f"{field_path} is not a shared-state field; use {suggestion}.")
+
     def get_violation_count(self, agent_id: str) -> int:
         """Count governance violations for a specific agent."""
         state = self.load()
@@ -923,15 +1085,190 @@ class SharedStateManager:
 
     # --- INTERNAL ---
 
-    def _save(self, state: dict) -> None:
-        with open(self.state_path, "w", encoding="utf-8") as f:
-            dump_yaml(state, f, default_flow_style=False,
-                      allow_unicode=True, sort_keys=False)
+    def _assert_store_clear(self) -> None:
+        """Refuse to write while a Syncthing conflict copy sits beside the store."""
+        from core.engine.store_guard import assert_no_conflicts
+
+        audit = getattr(self.logger, "log_path", None)
+        assert_no_conflicts(audit_path=audit if isinstance(audit, Path) else None)
+
+    def _save(self, state: dict, event: dict | None = None) -> bool:
+        """Persist ``state``; True when the SQL transaction carried ``event`` too.
+
+        A migrated project commits the row and event in one transaction, then
+        renders the files from it; a failed commit raises StateCommitError and
+        leaves both files untouched. An unmigrated project keeps the file-first
+        write with a best-effort SQL mirror, and the caller records any event.
+        A project owned by another machine (``core_identity.owner_machine``) is
+        refused before anything is written, on either path.
+        """
+        if self.enforce_owner:
+            from core.engine.project_handover import assert_owner
+            assert_owner(self.project_id, state)
+        self._assert_store_clear()
+        if self._stage is not None:
+            self._stage.state = copy.deepcopy(state)
+            if event:
+                self._stage.events.append(event)
+            return True
+        try:
+            from core.db import commit_shared_state
+            version = commit_shared_state(
+                self.project_id, state, event, expected_version=self._version
+            )
+        except StateCommitError:
+            raise
+        except Exception as exc:
+            if state.get("_meta", {}).get("storage_authority") == "sql":
+                raise StateCommitError(f"shared-state store failed: {exc}") from exc
+            logger.debug("shared-state commit skipped, treating as unmigrated: %s", exc)
+            version = None
+        if version is not None:
+            self._version = version
+            self._render(state, version)
+            return True
+        _atomic_dump_yaml(self.state_path, state, default_flow_style=False,
+                          allow_unicode=True, sort_keys=False)
         try:
             from core.db import upsert_shared_state
             upsert_shared_state(self.project_id, state)
         except Exception as exc:
             logger.debug("shared-state DB upsert failed (non-blocking): %s", exc)
+        return False
+
+    @property
+    def stage(self) -> "_Stage | None":
+        """The open staged commit, or None outside ``staged()`` or for an unmigrated project."""
+        return self._stage
+
+    @contextmanager
+    def staged(self):
+        """Gather every save in the block into one SQL transaction.
+
+        For a migrated project on SQLite, ``_save`` calls only stage the state
+        and their events; on a clean exit one commit writes the row, all events
+        and the ``extras`` callables (each given the open connection), then
+        renders the files and runs ``after`` callbacks. An exception leaves SQL
+        and both files untouched. Yields the stage, or None when the project is
+        unmigrated or on PostgreSQL, where saves keep their per-call path.
+        """
+        if self._stage is not None or self._migrated_row() is None or self._is_postgres():
+            yield None
+            return
+        stage = self._stage = _Stage()
+        try:
+            yield stage
+        finally:
+            self._stage = None
+        if stage.state is None and not (stage.events or stage.extras):
+            return
+        state = stage.state if stage.state is not None else self.load()
+        self._assert_store_clear()
+
+        def extra(conn) -> None:
+            for write in stage.extras:
+                write(conn)
+
+        from core.db import commit_shared_state
+        version = commit_shared_state(
+            self.project_id, state, stage.events,
+            expected_version=self._version, extra=extra,
+        )
+        if version is None:
+            raise StateCommitError("project is no longer migrated; staged write refused")
+        self._version = version
+        self._render(state, version)
+        for callback in stage.after:
+            callback()
+
+    @staticmethod
+    def _is_postgres() -> bool:
+        try:
+            from core.runtime_config import get_database_backend
+            return get_database_backend().get("active_provider") == "postgresql"
+        except Exception:
+            return False
+
+    def _render(self, state: dict, version: int) -> list[Path]:
+        """Render shared_state.yaml and the decision file from the committed row.
+
+        The row is already authoritative, so a failed render only logs: the
+        recorded hash then no longer matches the files, and the next write
+        renders again. Files that no longer match the hash recorded at load were
+        edited by hand: they are copied to ``*.hand-edit-<UTC>`` first (returned),
+        and the decision file is written from the row alone, never merged. An
+        empty recorded hash counts as a mismatch; None means nothing recorded.
+        """
+        saved: list[Path] = []
+        try:
+            self.project_dir.mkdir(parents=True, exist_ok=True)
+            if self._render_hash is not None and self.rendered_hash() != self._render_hash:
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                for path in (self.state_path, self._decision_log_path()):
+                    if path.exists():
+                        copy_path = path.with_name(f"{path.name}.hand-edit-{stamp}")
+                        shutil.copy2(path, copy_path)
+                        saved.append(copy_path)
+                self._decision_log_path().unlink(missing_ok=True)
+            _atomic_dump_yaml(self.state_path, state, default_flow_style=False,
+                              allow_unicode=True, sort_keys=False)
+            self._write_decisions_from_row(state)
+            from core.db import record_render_hash
+            self._render_hash = self.rendered_hash()
+            record_render_hash(self.project_id, version, self._render_hash)
+        except Exception as exc:
+            logger.warning("render of %s from SQL failed (row v%s is committed): %s",
+                           self.project_id, version, exc)
+        return saved
+
+    def _write_decisions_from_row(self, state: dict) -> None:
+        """Write the decision file from the row's decision log alone (no merge)."""
+        decisions = state.get("decisions", {}).get("decision_log", [])
+        path = self._decision_log_path()
+        if not decisions:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._assert_store_clear()
+        _atomic_dump_yaml(path, list(decisions), default_flow_style=False)
+
+    def rendered_hash(self) -> str:
+        """SHA-256 over the rendered shared_state.yaml and decision_log.yaml, as on disk."""
+        digest = hashlib.sha256()
+        for path in (self.state_path, self._decision_log_path()):
+            if path.exists():
+                digest.update(path.read_bytes())
+        return digest.hexdigest()
+
+    def adopt_sql_authority(self) -> int:
+        """Migrate this project: commit its current state as the authoritative row.
+
+        Never called by the engine itself; it is the entry point for the import
+        tool (T06, gate G2). Another machine's project is refused, and an unowned
+        one is recorded as owned by this machine. Returns the row version. A decision file that is not a
+        flat list, or holds an entry the row's log lacks (a same-id decision with
+        other content), is copied to ``*.hand-edit-<UTC>`` before the render; the copies are left in
+        ``self.adopted_copies``.
+        """
+        from core.engine.project_handover import assert_owner, machine_id
+
+        state = self.load()
+        assert_owner(self.project_id, state)
+        state.setdefault("core_identity", {}).setdefault("owner_machine", machine_id())
+        state.setdefault("_meta", {})["storage_authority"] = "sql"
+        self._assert_store_clear()
+        from core.db import commit_shared_state
+        version = commit_shared_state(self.project_id, state, adopt=True)
+        self._version = version
+        log = state.get("decisions", {}).get("decision_log", [])
+        path = self._decision_log_path()
+        if path.exists():
+            with open(path, encoding="utf-8") as f:
+                loaded = yaml.safe_load(f)
+            if loaded is not None and (
+                    not isinstance(loaded, list) or any(d not in log for d in loaded)):
+                self._render_hash = ""
+        self.adopted_copies = self._render(state, version)
+        return version
 
 
 # --- CLI ---

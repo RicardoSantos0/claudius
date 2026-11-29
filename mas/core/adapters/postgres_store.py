@@ -116,9 +116,18 @@ def init_db(db_url: str) -> None:
                 CREATE TABLE IF NOT EXISTS shared_states (
                     project_id TEXT PRIMARY KEY,
                     state JSONB NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 0,
+                    render_hash TEXT
                 )
                 """
+            )
+            cur.execute(
+                "ALTER TABLE shared_states ADD COLUMN IF NOT EXISTS "
+                "version INTEGER NOT NULL DEFAULT 0"
+            )
+            cur.execute(
+                "ALTER TABLE shared_states ADD COLUMN IF NOT EXISTS render_hash TEXT"
             )
             cur.execute(
                 """
@@ -373,29 +382,36 @@ def query_by_action_id(db_url: str, action_id: str) -> Optional[dict]:
     return item
 
 
-def upsert_shared_state(db_url: str, project_id: str, state: dict) -> None:
+def upsert_shared_state(db_url: str, project_id: str, state: dict,
+                        version: int | None = None,
+                        render_hash: str | None = None) -> None:
+    """Mirror a state row. Version and render hash are kept unless supplied."""
     init_db(db_url)
     now = datetime.now(timezone.utc).isoformat()
     with connect(db_url) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO shared_states(project_id, state, updated_at)
-                VALUES (%s, %s::jsonb, %s)
+                INSERT INTO shared_states(project_id, state, updated_at, version, render_hash)
+                VALUES (%s, %s::jsonb, %s, COALESCE(%s, 0), %s)
                 ON CONFLICT (project_id)
-                DO UPDATE SET state = EXCLUDED.state, updated_at = EXCLUDED.updated_at
+                DO UPDATE SET state = EXCLUDED.state, updated_at = EXCLUDED.updated_at,
+                    version = COALESCE(%s, shared_states.version),
+                    render_hash = COALESCE(%s, shared_states.render_hash)
                 """,
-                (project_id, json.dumps(state), now),
+                (project_id, json.dumps(state), now, version, render_hash,
+                 version, render_hash),
             )
         conn.commit()
 
 
-def get_shared_state(db_url: str, project_id: str) -> Optional[dict]:
+def get_shared_state_row(db_url: str, project_id: str) -> Optional[dict]:
+    """The state with its version and render hash, or None when there is no row."""
     init_db(db_url)
     with connect(db_url) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
-                "SELECT state FROM shared_states WHERE project_id = %s",
+                "SELECT state, version, render_hash FROM shared_states WHERE project_id = %s",
                 (project_id,),
             )
             row = cur.fetchone()
@@ -403,8 +419,96 @@ def get_shared_state(db_url: str, project_id: str) -> Optional[dict]:
         return None
     state = row.get("state")
     if isinstance(state, str):
-        return json.loads(state)
-    return state
+        state = json.loads(state)
+    return {"state": state, "version": row["version"], "render_hash": row["render_hash"]}
+
+
+def get_shared_state(db_url: str, project_id: str) -> Optional[dict]:
+    row = get_shared_state_row(db_url, project_id)
+    return row["state"] if row else None
+
+
+def commit_state(db_url: str, project_id: str, state: dict,
+                 event: dict | list[dict] | None = None,
+                 expected_version: int | None = None, adopt: bool = False,
+                 extra=None) -> int | None:
+    """Same contract as the SQLite adapter: row and events in one transaction.
+
+    ``extra(conn)`` receives the open psycopg connection before the commit.
+
+    Returns None for an unmigrated project; failures after that raise
+    StateCommitError and roll back.
+    """
+    from core.adapters.sqlite_shared_state import StateCommitError
+
+    current = None if adopt else get_shared_state_row(db_url, project_id)
+    if not adopt and (current is None or current["render_hash"] is None):
+        return None
+    try:
+        with connect(db_url) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT version FROM shared_states WHERE project_id = %s FOR UPDATE",
+                        (project_id,),
+                    )
+                    row = cur.fetchone()
+                    version = row[0] if row else 0
+                    if expected_version is not None and not adopt and version != expected_version:
+                        raise StateCommitError(
+                            f"state version is {version}, expected {expected_version}: "
+                            "another writer committed first; reload and retry"
+                        )
+                    cur.execute(
+                        """
+                        INSERT INTO shared_states(project_id, state, updated_at, version, render_hash)
+                        VALUES (%s, %s::jsonb, %s, %s, '')
+                        ON CONFLICT (project_id) DO UPDATE SET state = EXCLUDED.state,
+                            updated_at = EXCLUDED.updated_at, version = EXCLUDED.version,
+                            render_hash = COALESCE(shared_states.render_hash, '')
+                        """,
+                        (project_id, json.dumps(state),
+                         datetime.now(timezone.utc).isoformat(), version + 1),
+                    )
+                    for event in ([event] if isinstance(event, dict) else event or []):
+                        from core.utils.log_helpers import make_log_entry
+                        entry = make_log_entry(
+                            agent_id=event["agent_id"], action_type=event["action_type"],
+                            intent=event["intent"], result_shape=event.get("result_shape", ""),
+                        )
+                        entry["params"]["inputs"] = event.get("payload") or {}
+                        cur.execute(
+                            """
+                            INSERT INTO agent_events(project_id, agent_id, action_type, timestamp,
+                                                     intent, result_shape, payload)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+                            """,
+                            (project_id, event["agent_id"], event["action_type"],
+                             datetime.now(timezone.utc).isoformat(), event["intent"],
+                             event.get("result_shape", ""), json.dumps(entry)),
+                        )
+                if extra:
+                    extra(conn)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+    except StateCommitError:
+        raise
+    except Exception as exc:
+        raise StateCommitError(f"state commit failed: {exc}") from exc
+    return version + 1
+
+
+def record_render_hash(db_url: str, project_id: str, version: int, render_hash: str) -> None:
+    """Record the hash of the files rendered from ``version``; a newer version wins."""
+    with connect(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE shared_states SET render_hash = %s WHERE project_id = %s AND version = %s",
+                (render_hash, project_id, version),
+            )
+        conn.commit()
 
 
 def query_graph_node(db_url: str, node_id: str) -> Optional[dict]:

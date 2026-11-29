@@ -1,0 +1,14 @@
+# ============================================================
+# CLIENT ARTIFACTS
+# Written by the Inquirer Agent at intake Step 1a, to
+# intake/client_artifacts.yaml. One entry per material the brief names.
+# ============================================================
+
+client_artifacts:
+  - name: ""              # Short label for the material
+    path: ""              # File, folder or URL named in the brief
+    kind: ""              # rubric | notebook | style_guide | decision_log | report | data | other
+    named_in_brief: ""    # The brief wording that names it
+    read: false           # true once the Inquirer has read it
+    stated_rules: []      # Rules, limits or conventions the material states
+    shared_with: []       # Other consumers of this material (feeds shared_artifact_coupling)

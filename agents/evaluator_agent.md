@@ -219,6 +219,19 @@ SharedStateManager.owner_of("evaluation.performance_metrics")
 # → ["evaluator_agent", "mode": "append_only"]
 ```
 
+### Per-criterion label table
+
+Every evaluation report carries one table with a row per acceptance criterion, because the engine scores the labels and a criterion that only appears in prose cannot be scored. The label is one of four values, and each means a different thing for the score:
+
+| Label | Meaning | Effect on `acceptance_criteria_pass_rate` |
+|-------|---------|-------------------------------------------|
+| `met` | Delivered, with evidence named in the row | Counts as passed |
+| `partial` | Part of it was retired by a decision; the `remainder` column states what is still owed | Scored on the remainder: passed only when the remainder is met |
+| `unmet` | Not delivered and still owed | Counts as failed |
+| `superseded` | Retired in whole by a decision | Left out of the rate; the report names the decision id |
+
+Give each row the criterion id, the label, the decision id for `superseded` and `partial`, the remainder for `partial`, and the evidence. Take the label from the criterion's `status` field. When a criterion has no `status`, only the boolean `met`, label it `met` or `unmet` from that flag and do not infer supersession from the project history: a migration that guessed would falsify the record. If a decision in the log retires a criterion whose `status` is still `met`, report the mismatch as a finding and ask the master to record the decision with `supersedes_acceptance`, which updates the criteria in the same write.
+
 ### Wire Format (agent-to-agent)
 All handoff payloads must include `_v` and `s` fields:
 ```yaml

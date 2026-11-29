@@ -6,7 +6,10 @@ CLOSED.md for any project where status=closed but CLOSED.md is missing. Idempote
 
 DRY-RUN by default; pass --apply to write.
 """
-import os, glob, sys, yaml
+import os
+import glob
+import sys
+import yaml
 from datetime import datetime, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -38,7 +41,7 @@ def main():
                 f"- project_id: {os.path.basename(d)}",
                 f"- closed_at: {ci.get('updated_at', datetime.now(timezone.utc).isoformat())}",
                 f"- final_phase: {ci.get('current_phase', 'closed')}",
-                f"- status: closed",
+                "- status: closed",
                 "- note: CLOSED.md backfilled by ms-02 lifecycle reconciliation "
                 "(project was closed via state write before the full `mas close` flow existed).",
                 "",

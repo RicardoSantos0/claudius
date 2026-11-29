@@ -1,0 +1,19 @@
+# memory_routing.yaml: close condition (prop-016). Copy to the project folder (or governance/)
+# before `mas close`. The master lists every provider-local lesson the sessions relied on and
+# says where it now lives in governed state; the scribe records the file.
+#
+# home is one of:
+#   standing_rule    a rule in the project's standing rules; ref names the rule id (and decision)
+#   decision         a decision in the decision log; ref names the decision id
+#   project_summary  PROJECT_SUMMARY.md; ref names the section or engine proposal
+#   stays_local      nowhere on purpose; reason is required
+# A lesson that is neither routed nor stays_local with a reason is not finished.
+routing:
+  - note: feedback_example.md          # provider, path or file name of the local note
+    lesson: "One line: what the note tells the next session to do"
+    home: standing_rule
+    ref: "d-000/example-rule"
+  - note: project_example.md
+    lesson: "Session status log"
+    home: stays_local
+    reason: "Working log, not a lesson of its own"

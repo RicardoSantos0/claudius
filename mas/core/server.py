@@ -16,6 +16,30 @@ and the CLI share one tested code path. `mcp` is an optional dependency
 from __future__ import annotations
 
 import dataclasses
+import functools
+import hashlib
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+
+from core.config import get_projects_dir, resolve_project_dir
+from core.utils.log_helpers import _get_connection, DB_PATH
+from core.utils.wire_protocol import encode as wire_encode, decode as wire_decode
+from core.engine.metrics_engine import MetricsEngine
+from core.engine.training_engine import TrainingEngine
+from core.engine.spawn_policy import SpawnPolicyEngine
+from core.engine.capability_registry import CapabilityRegistry
+from core.engine.intake_checker import IntakeChecker
+from core.engine.task_board import TaskBoard
+from core.engine.handoff_engine import HandoffEngine
+from core.engine.observability import build_slo_report, list_metric_samples
+from core.engine.backend_adapters import (
+    resolve_relational_backend,
+    resolve_vector_backend,
+    relational_backend_ready,
+    vector_backend_ready,
+)
 
 # mcp 2.0 removed mcp.server.fastmcp and renamed FastMCP to MCPServer. Both names are
 # accepted so this file stays correct on either release: this repo pins
@@ -33,6 +57,93 @@ mcp = MCPServer("mas-server", instructions=(
     "state, assemble the next agent prompt, and apply an LLM response from any "
     "provider (the provider-agnostic manual loop)."
 ))
+
+# --- Loaded-version guard (prop-028, parent observation 27) ----------------
+# The server imports some engine modules at start and others lazily, so a core file
+# edited on disk while it runs makes a call execute a mixture of old and new code.
+# At start it records a content hash of every core/*.py file; each tool call first
+# compares the files on disk (a cheap size and mtime check, re-hashing only when that
+# differs) and refuses, naming "restart mas-server", when any file was added, removed
+# or changed. A restart re-imports from disk and takes a new fingerprint, which clears
+# the refusal. A fresh start always matches itself, so it never refuses.
+
+_CORE_DIR = Path(__file__).resolve().parent
+
+
+def _core_files(root: Path) -> list[Path]:
+    return sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts)
+
+
+def _core_stat(root: Path) -> tuple:
+    stats = [(p, p.stat()) for p in _core_files(root)]
+    return tuple((p.relative_to(root).as_posix(), s.st_size, s.st_mtime_ns) for p, s in stats)
+
+
+def _core_hashes(root: Path) -> dict[str, str]:
+    return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in _core_files(root)}
+
+
+def _take_fingerprint(root: Path) -> dict:
+    return {"root": root, "stat": _core_stat(root), "hashes": _core_hashes(root)}
+
+
+_LOADED = _take_fingerprint(_CORE_DIR)
+
+
+def core_drift() -> list[str]:
+    """Core files whose content on disk differs from what this server loaded at start."""
+    root = _LOADED["root"]
+    stat = _core_stat(root)
+    if stat == _LOADED["stat"]:
+        return []
+    now, then = _core_hashes(root), _LOADED["hashes"]
+    changed = sorted(r for r in now.keys() | then.keys() if now.get(r) != then.get(r))
+    if not changed:  # timestamps moved, content did not: stop re-hashing on every call
+        _LOADED["stat"] = stat
+    return changed
+
+
+def _refusal(changed: list[str]) -> str:
+    shown = ", ".join(changed[:5]) + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
+    return ("Error: the MAS core on disk changed since this server started "
+            f"({shown}), so a call could run a mixture of old and new code. "
+            "Restart mas-server and retry.")
+
+
+def _guarded(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        changed = core_drift()
+        return _refusal(changed) if changed else fn(*args, **kwargs)
+    return wrapper
+
+
+_register_tool = mcp.tool
+
+
+def _tool(*args, **kwargs):
+    """`mcp.tool()` whose tools refuse while the core on disk differs from the loaded one."""
+    register = _register_tool(*args, **kwargs)
+    return lambda fn: register(_guarded(fn))
+
+
+mcp.tool = _tool
+
+
+def _run_cli(*args: str) -> str:
+    """Run a `mas` command in-process and return its output; the twin of that command.
+
+    MCP twins of commands whose logic lives in the command body call this, so the tool
+    and the shell run one code path instead of two copies."""
+    from click.testing import CliRunner
+    from core.cli import main
+
+    result = CliRunner().invoke(main, list(args))
+    out = (result.output or "").strip()
+    if result.exit_code:
+        return f"Error: {out or f'mas {args[0]} exited {result.exit_code}'}"
+    return out or "[ok]"
 
 
 def _sm(project_id: str):
@@ -68,7 +179,7 @@ def mas_status(project_id: str) -> str:
     ci = st.get("core_identity", {})
     wf = st.get("workflow", {})
     pending = [h for h in wf.get("handoff_history", []) if _is_pending(h)]
-    from core.engine.lifecycle_guard import stale_delegations
+    from core.engine.lifecycle_guard import cadence_overdue, stale_delegations
 
     return _yaml({
         "project_id": project_id,
@@ -79,20 +190,87 @@ def mas_status(project_id: str) -> str:
         "completed_phases": wf.get("completed_phases", []),
         "pending_handoffs": len(pending),
         "stale_delegation": stale_delegations(st),
+        "cadence_overdue": cadence_overdue(st),
+        "units": TaskBoard(project_id).read_units(),
     })
 
 
 @mcp.tool()
 def mas_state(project_id: str, path: str = "") -> str:
     """Read shared state. Optional dot-path, e.g. 'core_identity.current_phase'."""
-    cur = _sm(project_id).load()
-    if path:
-        for key in path.split("."):
-            if isinstance(cur, dict) and key in cur:
-                cur = cur[key]
-            else:
-                return f"[not found] {path}"
-    return _yaml(cur)
+    from core.engine import readers
+
+    if not path:
+        return _yaml(readers.state(project_id))
+    value = readers.state(project_id, [path])[path]
+    return f"[not found] {path}" if value is None else _yaml(value)
+
+
+@mcp.tool()
+def mas_state_import(project_id: str = "", all_projects: bool = False,
+                     dry_run: bool = False) -> str:
+    """Import YAML state into SQL authority (idempotent; online backup first).
+
+    Give a project_id, or all_projects=true for every project with a
+    shared_state.yaml. dry_run=true reports without writing. The CLI twin is
+    `mas state import --from-yaml`.
+    """
+    if bool(project_id) == all_projects:
+        return "Error: give either project_id or all_projects=true."
+    from core.engine.state_import import format_report, import_projects
+    from core.engine.store_guard import StoreConflictError
+
+    try:
+        report = import_projects(get_projects_dir(), project_id=project_id or None,
+                                 dry_run=dry_run)
+    except (ValueError, StoreConflictError) as exc:
+        return f"Error: {exc}"
+    return format_report(report)
+
+
+@mcp.tool()
+def mas_sync(project_id: str = "", dry_run: bool = False) -> str:
+    """Repair drift between project state and the queryable stores (idempotent).
+
+    Adds missing canonical events and re-renders hand-edited files from SQL; give a
+    project_id for one project, none for all. A project another machine owns is skipped.
+    dry_run=true previews. The CLI twin is `mas sync`.
+    """
+    return _run_cli("sync", *([project_id] if project_id else []),
+                    *(["--dry-run"] if dry_run else []))
+
+
+@mcp.tool()
+def mas_project_handover(project_id: str) -> str:
+    """Release this machine's ownership of a project and write its handover journal.
+
+    Idempotent. The CLI twin is `mas project handover`. Run on the owner machine,
+    then `mas_project_import` on the receiving machine once Syncthing has synced
+    the project folder.
+    """
+    from core.engine.project_handover import HandoverError, OwnerMachineError, format_report, handover
+    from core.engine.store_guard import StoreConflictError
+
+    try:
+        return format_report(handover(project_id, get_projects_dir()))
+    except (ValueError, HandoverError, OwnerMachineError, StoreConflictError) as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool()
+def mas_project_import(project_id: str) -> str:
+    """Take ownership of a project from its handover journal (idempotent).
+
+    Inserts the journal's missing events, replaces the state and renders the
+    files in one commit. The CLI twin is `mas project import`.
+    """
+    from core.engine.project_handover import HandoverError, format_report, import_handover
+    from core.engine.store_guard import StoreConflictError
+
+    try:
+        return format_report(import_handover(project_id, get_projects_dir()))
+    except (ValueError, HandoverError, StoreConflictError) as exc:
+        return f"Error: {exc}"
 
 
 @mcp.tool()
@@ -114,20 +292,67 @@ def mas_pending(project_id: str, expire_older_than_days: int = 0) -> str:
             hid = h.get("handoff_id") or h.get("id")
             if engine.expire(sm, hid, reason):
                 expired.append({"handoff_id": hid, "reason": reason})
-    st = _sm(project_id).load()
-    pending = [h for h in st.get("workflow", {}).get("handoff_history", []) if _is_pending(h)]
+    from core.engine import readers
+
     listing = [
-        {"handoff_id": h.get("handoff_id"), "from": h.get("from_agent"),
-         "to": h.get("to_agent"), "task": h.get("task_description")}
-        for h in pending
+        {"handoff_id": h["handoff_id"], "from": h["from_agent"],
+         "to": h["to_agent"], "task": h["task_description"]}
+        for h in readers.handoffs(project_id, status="pending")
     ]
     return _yaml({"expired": expired, "pending": listing} if expired else listing)
 
 
 @mcp.tool()
-def mas_decisions(project_id: str) -> str:
-    """Return the decision log for a project."""
-    return _yaml(_sm(project_id).load().get("decisions", {}).get("decision_log", []))
+def mas_decisions(project_id: str, filter: str = "") -> str:
+    """Return the decision log for a project; filter keeps records containing that text."""
+    from core.engine import readers
+
+    return _yaml(readers.decisions(project_id, filter or None))
+
+
+@mcp.tool()
+def mas_dispatches(project_id: str, agent: str = "", since: str = "") -> str:
+    """List a project's dispatches (read-only): id, agent, phase, time, route, receipt
+    and paired handoffs. The CLI twin is `mas dispatches`."""
+    from core.engine import readers
+
+    return _yaml(readers.dispatches(project_id, agent=agent or None, since=since or None))
+
+
+@mcp.tool()
+def mas_events(project_id: str, action_type: str = "", limit: int = 20,
+               event_id: str = "") -> str:
+    """Recent events (oldest first) with numeric id, action UUID and dispatch id; event_id
+    (numeric or UUID) returns that one event. The CLI twins are `mas events` and `mas explain`."""
+    from core.engine import readers
+
+    return _yaml(readers.events(
+        project_id, action_type=action_type or None, limit=limit, event_id=event_id or None))
+
+
+@mcp.tool()
+def mas_query(project_id: str, source: str, fields: list[str] | None = None,
+              where: list[dict] | None = None, limit: int = 50, offset: int = 0,
+              count_only: bool = False, agent_id: str = "", search: str = "") -> str:
+    """Read-only projection and filter over one source, so a large read never floods the context.
+
+    source: state, decisions, handoffs, dispatches, events or memory (memory needs
+    search: full-text over the store's indexed events, best match first). fields: dot
+    paths to keep, e.g. ["handoff_id", "token_usage.total_tokens"]. where: list of
+    {"field": dot path, "op": eq|ne|in|contains|gte|lte, "value": ...}, all must hold
+    ("in" takes a list). limit defaults to 50, maximum 500; offset pages. count_only
+    returns just the total. agent_id applies that agent's state projection to source
+    state. The reply is compact JSON, at most 8,000 characters, with a `truncated`
+    notice when rows were dropped. The shell twin is MasReader.query (core/client.py)."""
+    from core.engine import readers
+
+    try:
+        answer = readers.query(
+            project_id, source, fields=fields, where=where, limit=limit, offset=offset,
+            count_only=count_only, agent_id=agent_id or None, search=search or None)
+    except (ValueError, LookupError) as exc:
+        return f"Error: {exc}"
+    return json.dumps(answer, default=str, separators=(",", ":"))
 
 
 @mcp.tool()
@@ -447,11 +672,15 @@ def mas_ingest(
     cached_input_tokens: int = -1,
     cache_creation_input_tokens: int = -1,
     billable_input_tokens: int = -1,
+    confirm_large: bool = False,
+    note: str = "",
 ) -> str:
     """Apply an LLM response (from ANY provider) to governed state — the manual loop.
 
     Parses the wire block, records an accepted handoff, then advances/delegates/etc.
     Returns the structured outcome (phase_before/after, action, handoff_id, ...).
+    A prompt count above the configured bound is refused unless it carries a
+    cached split (cached_input_tokens) or confirm_large=True with a note.
     """
     from core.engine.manual_loop import apply_ingest
     receipt = None
@@ -496,6 +725,8 @@ def mas_ingest(
         response,
         agent_id or None,
         dispatch_receipt=receipt,
+        confirm_large=confirm_large,
+        note=note,
     )
     return _yaml(dataclasses.asdict(res))
 
@@ -514,27 +745,6 @@ def mas_ingest(
 # are already covered by mas_next_agent / mas_prompt / `mas run`).
 # ===========================================================================
 
-import json
-import re
-from datetime import datetime, timezone
-
-from core.config import get_projects_dir, resolve_project_dir
-from core.utils.log_helpers import _get_connection, DB_PATH
-from core.utils.wire_protocol import encode as wire_encode, decode as wire_decode
-from core.engine.metrics_engine import MetricsEngine
-from core.engine.training_engine import TrainingEngine
-from core.engine.spawn_policy import SpawnPolicyEngine
-from core.engine.capability_registry import CapabilityRegistry
-from core.engine.intake_checker import IntakeChecker
-from core.engine.task_board import TaskBoard
-from core.engine.handoff_engine import HandoffEngine
-from core.engine.observability import build_slo_report, list_metric_samples
-from core.engine.backend_adapters import (
-    resolve_relational_backend,
-    resolve_vector_backend,
-    relational_backend_ready,
-    vector_backend_ready,
-)
 
 _metrics_engine = MetricsEngine()
 _training_engine = TrainingEngine()
@@ -599,7 +809,9 @@ def mas_score_agent(project_id: str, agent_id: str, shared_state_json: str, task
         task_board_data = json.loads(task_board_json)
     except Exception as e:
         return f"Error: Invalid input JSON: {e}"
-    result = _metrics_engine.evaluate_agent(agent_id, shared_state, task_board_data)
+    result = _metrics_engine.evaluate_agent(
+        agent_id, shared_state, task_board_data, apply_floor=True,
+        project_dir=resolve_project_dir(project_id))
     return yaml.dump(result.to_dict(), default_flow_style=False, allow_unicode=True)
 
 
@@ -670,35 +882,72 @@ def mas_spawn_validate(project_id: str, request_json: str, registry_json: str, g
 
 @mcp.tool()
 def mas_create_milestone(project_id: str, milestone_json: str) -> str:
-    """Create a milestone. milestone_json is a JSON dict. Returns the new milestone_id."""
+    """Create a milestone. milestone_json is a JSON dict. Required: name,
+    completion_criteria. Optional: milestone_id, description, task_ids.
+    Returns the new milestone_id, or the validator's message when a field is missing."""
     try:
         milestone_data = json.loads(milestone_json)
     except Exception as e:
         return f"Error: Invalid milestone_json: {e}"
-    return f"[ok] Created milestone: {TaskBoard(project_id).create_milestone(milestone_data)}"
+    try:
+        return f"[ok] Created milestone: {TaskBoard(project_id).create_milestone(milestone_data)}"
+    except ValueError as e:
+        return f"Error: {e}"
 
 
 @mcp.tool()
 def mas_create_task(project_id: str, task_json: str) -> str:
-    """Add a task to the board. task_json is a JSON dict. Returns the new task_id."""
+    """Add a task to the board. task_json is a JSON dict. Required: description,
+    milestone. Optional: task_id, required_inputs, expected_outputs, dependencies,
+    assigned_to, estimated_effort. Returns the new task_id, or the validator's message
+    when a field is missing or invalid."""
     try:
         task_data = json.loads(task_json)
     except Exception as e:
         return f"Error: Invalid task_json: {e}"
-    return f"[ok] Created task: {TaskBoard(project_id).create_task(task_data)}"
+    try:
+        return f"[ok] Created task: {TaskBoard(project_id).create_task(task_data)}"
+    except ValueError as e:
+        return f"Error: {e}"
 
 
 @mcp.tool()
 def mas_update_status(project_id: str, task_id: str, status: str, notes: str = "",
-                      blocker_description: str = "", actual_effort: str = "") -> str:
-    """Update a task's status. Returns '[ok]' if updated, error otherwise."""
+                      blocker_description: str = "", actual_effort: str = "",
+                      decision_id: str = "") -> str:
+    """Update a task's status. Returns '[ok]' if updated, error otherwise.
+
+    Starting a task of a later delivery unit before the template unit is approved is
+    refused unless decision_id records the exception."""
     try:
         found = TaskBoard(project_id).update_status(
             task_id, status, notes=notes or None,
-            blocker_description=blocker_description or None, actual_effort=actual_effort or None)
+            blocker_description=blocker_description or None, actual_effort=actual_effort or None,
+            decision_id=decision_id or None)
     except Exception as e:
         return f"Error: {e}"
     return f"[ok] Status updated for {task_id}" if found else f"[error] Task not found: {task_id}"
+
+
+@mcp.tool()
+def mas_create_unit(project_id: str, unit_json: str) -> str:
+    """Add a delivery unit (week, chapter, release) at stage authoring.
+    unit_json: {"unit_id": ..., "title": ..., "template": true|false}. At most one template."""
+    try:
+        return f"[ok] Created unit: {TaskBoard(project_id).create_unit(json.loads(unit_json))}"
+    except Exception as e:
+        return f"Error: {e}"
+
+
+@mcp.tool()
+def mas_set_unit_stage(project_id: str, unit_id: str, stage: str, decision_id: str) -> str:
+    """Move a delivery unit to a stage (authoring, reliability_review, instructor_review,
+    approved, released), recording the decision id of the change."""
+    try:
+        TaskBoard(project_id).set_unit_stage(unit_id, stage, decision_id)
+    except Exception as e:
+        return f"Error: {e}"
+    return f"[ok] {unit_id} -> {stage} ({decision_id})"
 
 
 @mcp.tool()
@@ -791,12 +1040,17 @@ def mas_capability_gap_cert(project_id: str, requested_by: str, need: str, tags:
 
 @mcp.tool()
 def mas_capability_register(entry_json: str, authorized_by: str = "master_orchestrator") -> str:
-    """Register a new agent entry in the capability registry. entry_json is a JSON dict."""
+    """Register a new agent entry in the capability registry. entry_json is a JSON dict.
+    Required: agent_id, name, version, trust_tier, status, capabilities. A missing
+    field returns the validator's message."""
     try:
         entry = json.loads(entry_json)
     except Exception as e:
         return f"Error: Invalid entry_json: {e}"
-    mcp_registry.register_agent(entry, authorized_by=authorized_by)
+    try:
+        mcp_registry.register_agent(entry, authorized_by=authorized_by)
+    except ValueError as e:
+        return f"Error: {e}"
     return f"[ok] Registered: {entry.get('agent_id','?')}"
 
 
@@ -833,6 +1087,7 @@ def mas_intake_analyze(spec_json: str) -> str:
         "required_present": r.required_present, "required_missing": r.required_missing,
         "recommended_present": r.recommended_present, "recommended_missing": r.recommended_missing,
         "ambiguous": r.ambiguous,
+        "artifact_fields_missing": r.artifact_fields_missing,
     }, default_flow_style=False, allow_unicode=True)
 
 
@@ -895,6 +1150,9 @@ def mas_init(name_or_id: str, request_id: str = "", mode: str = "standard") -> s
     if sm.project_dir.exists():
         return f"Project '{project_id}' already exists at {sm.project_dir}"
     sm.initialize(request_id=request_id, mode=mode)
+    from core.utils.config import load_config
+    if load_config().get("storage", {}).get("new_projects_sql_authority"):
+        sm.adopt_sql_authority()
     return (f"Project initialized.\n  Project ID : {project_id}\n"
             f"  State file : {sm.state_path}\n  Request ID : {request_id}\n  Mode       : {mode}")
 
@@ -1161,6 +1419,105 @@ def mas_handoff_pending(project_id: str, to_agent: str = "") -> str:
     return "\n".join(lines)
 
 
+@mcp.tool()
+def mas_handoff_complete(project_id: str, handoff_id: str, reason: str,
+                         by_handoff: str = "", decision: str = "") -> str:
+    """Complete a pending handoff with a link and a reason: give by_handoff (the handoff
+    that answered it) or decision (the decision that disposes of it), not both. Never
+    touches an accepted or completed handoff. CLI twin: `mas handoff-complete`."""
+    sm = _get_sm(project_id)
+    if not sm.exists():
+        return f"Error: Project '{project_id}' not found."
+    from core.engine.close_preflight import complete_handoff
+    try:
+        return complete_handoff(sm, handoff_id, reason, by_handoff, decision)
+    except ValueError as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool()
+def mas_close_preflight(project_id: str) -> str:
+    """Read-only: list what blocks `mas close` (pending handoffs, open questions older than
+    30 days, released units without an approvals row, memory_routing.yaml, repair debt).
+    CLI twin: `mas close --preflight-only`."""
+    from pathlib import Path
+    from core.engine.close_preflight import run_preflight
+    sm = _get_sm(project_id)
+    if not sm.exists():
+        return f"Error: Project '{project_id}' not found."
+    findings = run_preflight(project_id, sm.load(), sm.project_dir, Path(get_projects_dir()))
+    if not findings:
+        return "Preflight clear."
+    return "\n".join(f"[{'blocks' if f.blocking else 'warn'}] {f.condition}: {f.detail}. {f.hint}"
+                     for f in findings)
+
+
+@mcp.tool()
+def mas_flag_evidence(project_id: str, agent_id: str = "master_orchestrator") -> str:
+    """Read-only: the five checks that withdraw or keep an agent probation flag (approvals
+    complete, pending handoffs answered or fresh, dispatch_guard.log clean, releases covered
+    by a self-dispatch, no wrong-path writes). CLI twin: `mas flag-evidence`."""
+    from core.engine import readers
+    from core.engine.flag_evidence import format_checks, run_flag_evidence
+    sm = _get_sm(project_id)
+    if not sm.exists():
+        return f"Error: Project '{project_id}' not found."
+    return format_checks(run_flag_evidence(readers.state(project_id), sm.project_dir, agent_id))
+
+
+# --- CLI twins (prop-028): one code path with the shell command -------------
+
+@mcp.tool()
+def mas_log_tokens(project_id: str, agent_id: str = "master_orchestrator",
+                   prompt_tokens: int = 0, completion_tokens: int = 0,
+                   cached_input_tokens: int = 0, cache_write_tokens: int = 0,
+                   billable_input_tokens: int = 0, dispatch_id: str = "",
+                   note: str = "") -> str:
+    """Record manual-mode token usage for a project (give prompt_tokens or
+    completion_tokens). dispatch_id is a full id or its first 8 characters, as in
+    `mas dispatches`. The CLI twin is `mas log-tokens`."""
+    args = ["log-tokens", project_id, "--agent", agent_id,
+            "--prompt", str(prompt_tokens), "--completion", str(completion_tokens),
+            "--cached-input", str(cached_input_tokens), "--cache-write", str(cache_write_tokens),
+            "--billable-input", str(billable_input_tokens), "--note", note]
+    return _run_cli(*args, *(["--dispatch-id", dispatch_id] if dispatch_id else []))
+
+
+@mcp.tool()
+def mas_tokens(project_id: str) -> str:
+    """Token usage summary for a project. The CLI twin is `mas tokens`."""
+    return _run_cli("tokens", project_id)
+
+
+@mcp.tool()
+def mas_check_artifacts(project_id: str, phase: str = "") -> str:
+    """Check that the required artifacts of a phase (default: the current one) exist on
+    disk. The CLI twin is `mas check-artifacts`."""
+    return _run_cli("check-artifacts", project_id, *(["--phase", phase] if phase else []))
+
+
+@mcp.tool()
+def mas_skill_usage(project_id: str) -> str:
+    """Per-project skill recommendation and invocation history. The CLI twin is
+    `mas skill-usage`."""
+    return _run_cli("skill-usage", project_id)
+
+
+@mcp.tool()
+def mas_reopen(project_id: str, phase: str = "execution", reason: str = "") -> str:
+    """Reopen a closed project into a phase. The CLI twin is `mas reopen`."""
+    return _run_cli("reopen", project_id, "--phase", phase, "--reason", reason)
+
+
+@mcp.tool()
+def mas_close(project_id: str, force: bool = False, decision_id: str = "") -> str:
+    """Finalize a project through the same preflight as `mas close`. force=true closes
+    past the preflight findings and needs decision_id, a logged decision that authorises
+    it. `mas_close_preflight` lists the findings without closing."""
+    return _run_cli("close", project_id, *(["--force"] if force else []),
+                    *(["--decision", decision_id] if decision_id else []))
+
+
 # --- Wire protocol ---------------------------------------------------------
 
 @mcp.tool()
@@ -1424,6 +1781,14 @@ def mas_consultation_required(project_id: str) -> str:
 
 def main() -> None:
     """Console entrypoint for the `mas-server` script (MCP stdio transport)."""
+    # prop-032: re-project the capability registry once at start when its sources
+    # changed; never block the server on a projection failure.
+    try:
+        from core.engine.registry_projection import ensure_projected
+        ensure_projected()
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("registry projection at start failed: %s", exc)
     mcp.run()
 
 

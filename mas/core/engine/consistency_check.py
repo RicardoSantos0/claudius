@@ -66,7 +66,8 @@ def check_decision_consistency(state_decisions, disk_decisions) -> list[dict]:
     """Compare decision ids between canonical state and the on-disk decision_log file.
 
     disk_only (decisions on disk missing from state) is HIGH — that is data loss
-    (the d-004 case). state_only (disk file trails state) is LOW — benign.
+    (the d-004 case). state_only (disk file trails state) is MEDIUM: the file is
+    a view of state, but a trailing one hides decisions from readers of the file.
     """
     ss = _decision_ids(state_decisions)
     disk = _decision_ids(disk_decisions)
@@ -85,7 +86,7 @@ def check_decision_consistency(state_decisions, disk_decisions) -> list[dict]:
         findings.append({
             "check": "decisions",
             "direction": "state_only",
-            "severity": "low",
+            "severity": "medium",
             "ids": state_only,
             "detail": "decisions/decision_log.yaml trails canonical state",
         })
@@ -133,6 +134,39 @@ def check_decision_record_quality(state_decisions: Any) -> list[dict]:
             ),
         }
     ]
+
+
+def check_implementation_coverage(state_decisions: Any) -> list[dict]:
+    """prop-003 backstop: an implementation decision must name the handoff it covers.
+
+    A decision marked `implementation: true` carries `covers_handoff`, or is itself
+    a user_authorized_bypass, or names one in `bypass_decision`. Anything else is
+    work with no entry in the handoff ledger.
+    """
+    decisions = state_decisions
+    if isinstance(decisions, dict):
+        decisions = decisions.get("decision_log") or decisions.get("decisions") or []
+    if not isinstance(decisions, list):
+        return []
+    uncovered = [
+        d.get("decision_id") or d.get("id") or index
+        for index, d in enumerate(decisions, start=1)
+        if isinstance(d, dict)
+        and d.get("implementation")
+        and not d.get("covers_handoff")
+        and not d.get("bypass_decision")
+        and d.get("source") != "user_authorized_bypass"
+    ]
+    if not uncovered:
+        return []
+    return [{
+        "check": "implementation_without_handoff",
+        "severity": "medium",
+        "ids": uncovered,
+        "detail": "implementation decision(s) name no covers_handoff and no bypass "
+                  "decision; self-dispatch with `mas prompt <project> master_orchestrator` "
+                  "and record the work with `mas ingest`",
+    }]
 
 
 def check_task_store_consistency(state_execution, task_board_data) -> list[dict]:
@@ -425,6 +459,7 @@ def check_project(project_id: str, projects_root: Path | None = None) -> Consist
         })
     findings += check_decision_consistency(state.get("decisions") or {}, disk_dec)
     findings += check_decision_record_quality(state.get("decisions") or {})
+    findings += check_implementation_coverage(state.get("decisions") or {})
 
     from core.engine.task_board import TaskBoard
     task_board = TaskBoard(project_id, projects_root=projects_root)

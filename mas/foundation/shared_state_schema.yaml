@@ -61,6 +61,18 @@ shared_state:
       set_by: "master_orchestrator"
       mutability: "master_only"
       required: true
+    owner_machine:
+      type: "string"
+      set_by: "system"
+      mutability: "system_managed"
+      required: false
+      description: "Machine allowed to write this project (topology B). Absent means unowned. 'handover:<machine>' means released, waiting for `mas project import`. A machine names itself with MAS_MACHINE_ID or its hostname; that identity is never stored in a synced file."
+    handover_count:
+      type: "integer"
+      set_by: "system"
+      mutability: "system_managed"
+      required: false
+      description: "Number of handovers so far; an import refuses a journal older than the local count."
 
   # --- PROJECT DEFINITION ---
   # Written primarily by Inquirer and Product Manager.
@@ -111,6 +123,11 @@ shared_state:
       type: "list[criterion]"
       set_by: "product_manager_agent"
       mutability: "immutable_after_master_approval"
+      criterion_status_fields:
+        status: "enum[met, partial, unmet, superseded] | absent — absent means legacy: met or unmet from the boolean `met`"
+        superseded_by: "string | null — decision id that retired the criterion (in whole or in part)"
+        remainder: "string | null — what is still owed when status is partial"
+        set_by: "decision_log append carrying supersedes_acceptance, in the same write; never guessed by migration"
     risk_classification:
       type: "enum"
       values: ["low", "medium", "high", "critical"]
@@ -455,3 +472,15 @@ shared_state:
       set_by: "master_orchestrator"
       mutability: "append_only"
       description: "Master's synthesis of consultant input into a decision"
+
+  # --- META ---
+  _meta:
+    path_errors:
+      type: "list[path_error]"
+      set_by: "system"
+      mutability: "append_only"
+      description: >-
+        Writes rejected because the path is not a field (for example decisions.log).
+        Each entry holds timestamp, agent_id, field_path and suggestion (the canonical
+        path). Not a governance violation; governance_violations keeps unauthorized
+        writes to existing fields and overwrites of append-only fields.

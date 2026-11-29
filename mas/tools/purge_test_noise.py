@@ -9,7 +9,11 @@ Usage:
     python mas/tools/purge_test_noise.py            # dry-run report
     python mas/tools/purge_test_noise.py --apply    # perform deletion
 """
-import sqlite3, os, re, sys, glob
+import sqlite3
+import os
+import re
+import sys
+import glob
 from datetime import datetime, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -68,7 +72,8 @@ def backup_database(con: sqlite3.Connection) -> str:
 
 
 def main():
-    con = sqlite3.connect(DB); cur = con.cursor()
+    con = sqlite3.connect(DB)
+    cur = con.cursor()
     # gather all project_ids seen across the data tables
     pids = set()
     for tbl, col in [("agent_events", "project_id"), ("shared_states", "project_id")]:

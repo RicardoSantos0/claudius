@@ -10,6 +10,8 @@ Backed by two files in the project's execution/ directory:
 Task statuses:     planned → assigned → in_progress → (completed | blocked | failed)
 Milestone statuses: pending → in_progress → (completed | blocked)
 Effort tiers:       trivial | small | medium | large | extra-large
+Unit stages:        authoring → reliability_review → instructor_review → approved → released
+                    (optional rows for repeated deliveries; one unit may be the template)
 
 Usage as library:
     from core.engine.task_board import TaskBoard
@@ -45,11 +47,36 @@ ROOT = mas_root()
 VALID_TASK_STATUSES = {"planned", "assigned", "in_progress", "blocked", "completed", "failed"}
 VALID_MILESTONE_STATUSES = {"pending", "in_progress", "completed", "blocked"}
 VALID_EFFORT_TIERS = {"trivial", "small", "medium", "large", "extra-large"}
+UNIT_STAGES = ("authoring", "reliability_review", "instructor_review", "approved", "released")
+TEMPLATE_READY_STAGES = ("approved", "released")
 OVER_EFFORT_MULTIPLIER = 2   # flag if actual > 2x typical of effort tier
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def load_units(board_path: Path) -> list:
+    """Read the unit rows from a task_board.yaml without creating or syncing it."""
+    if not board_path.exists():
+        return []
+    with open(board_path, encoding="utf-8") as f:
+        return (yaml.safe_load(f) or {}).get("units", []) or []
+
+
+def format_unit_table(units: list) -> list[str]:
+    """Render delivery units as a Markdown table; empty list when there are none."""
+    if not units:
+        return []
+    lines = ["| Unit | Stage | Decision | Template |", "|------|-------|----------|----------|"]
+    for u in units:
+        history = u.get("stage_history") or []
+        decision = (history[-1].get("decision_id") or "-") if history else "-"
+        lines.append(
+            f"| {u['unit_id']} | {u.get('stage', 'authoring')} | {decision} "
+            f"| {'yes' if u.get('template') else ''} |"
+        )
+    return lines
 
 
 def reconcile_plan_with_shared_state(plan: dict, state: dict) -> tuple[dict, dict]:
@@ -340,6 +367,13 @@ class TaskBoard:
                     if key not in current or current[key] in (None, [], ""):
                         current[key] = value
 
+        known_units = {u["unit_id"] for u in existing.get("units", [])}
+        for raw in plan.get("units", []) or []:
+            unit = self._new_unit(raw)
+            if unit["unit_id"] not in known_units:
+                existing.setdefault("units", []).append(unit)
+                known_units.add(unit["unit_id"])
+
         added = 0
         for task in tasks:
             if task["task_id"] not in existing_task_ids:
@@ -478,6 +512,74 @@ class TaskBoard:
                 ms["started_at"] = _now()
 
     # ------------------------------------------------------------------
+    # Delivery units (repeated weeks, chapters, releases)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _new_unit(unit_data: dict) -> dict:
+        unit_id = unit_data.get("unit_id") or unit_data.get("id")
+        if not unit_id:
+            raise ValueError(f"unit missing unit_id: {unit_data!r}")
+        return {
+            "unit_id": unit_id,
+            "title": unit_data.get("title", ""),
+            "template": bool(unit_data.get("template", False)),
+            "stage": "authoring",
+            "stage_history": [],
+        }
+
+    def create_unit(self, unit_data: dict) -> str:
+        """Add a delivery unit at stage authoring. At most one unit is the template."""
+        unit = self._new_unit(unit_data)
+        data = self._load()
+        units = data.setdefault("units", [])
+        if any(u["unit_id"] == unit["unit_id"] for u in units):
+            raise ValueError(f"Unit already exists: {unit['unit_id']}")
+        if unit["template"] and any(u.get("template") for u in units):
+            raise ValueError("A template unit is already named")
+        units.append(unit)
+        self._save(data)
+        return unit["unit_id"]
+
+    def set_unit_stage(self, unit_id: str, stage: str, decision_id: str) -> None:
+        """Move a unit to a stage; the decision id of the change is required."""
+        if stage not in UNIT_STAGES:
+            raise ValueError(f"Invalid stage '{stage}'. Must be one of: {list(UNIT_STAGES)}")
+        if not decision_id:
+            raise ValueError("A decision id is required for every unit stage change")
+        data = self._load()
+        unit = next((u for u in data.get("units", []) if u["unit_id"] == unit_id), None)
+        if unit is None:
+            raise ValueError(f"Unit not found: {unit_id}")
+        unit["stage"] = stage
+        unit.setdefault("stage_history", []).append(
+            {"stage": stage, "decision_id": decision_id, "at": _now()}
+        )
+        self._save(data)
+
+    def read_units(self) -> list:
+        """Return the unit rows without creating a board file (empty when none)."""
+        return load_units(self.board_path)
+
+    @staticmethod
+    def _check_template_gate(data: dict, task: dict, decision_id: Optional[str]) -> None:
+        """Refuse to start a later unit's task before the template unit is approved,
+        unless a decision id records the exception."""
+        unit_id = task.get("unit")
+        template = next((u for u in data.get("units", []) if u.get("template")), None)
+        if not unit_id or template is None or unit_id == template["unit_id"]:
+            return
+        if template.get("stage") in TEMPLATE_READY_STAGES:
+            return
+        if not decision_id:
+            raise ValueError(
+                f"Task {task['task_id']} belongs to unit {unit_id}, but template unit "
+                f"{template['unit_id']} is at stage '{template.get('stage')}', not approved. "
+                "Pass a decision id that records the exception."
+            )
+        task["exception_decision_id"] = decision_id
+
+    # ------------------------------------------------------------------
     # Tasks
     # ------------------------------------------------------------------
 
@@ -525,6 +627,8 @@ class TaskBoard:
             "completed_at": None,
             "notes": task_data.get("notes", ""),
         }
+        if task_data.get("unit"):
+            task["unit"] = task_data["unit"]
 
         # Register task_id in milestone
         ms = next((m for m in data["milestones"]
@@ -548,11 +652,13 @@ class TaskBoard:
         notes: Optional[str] = None,
         blocker_description: Optional[str] = None,
         actual_effort: Optional[str] = None,
+        decision_id: Optional[str] = None,
     ) -> bool:
         """
         Update a task's status.
         Returns True if found and updated, False if task not found.
-        Raises ValueError for invalid status.
+        Raises ValueError for invalid status, or for starting a later unit's task
+        before the template unit is approved without a decision_id.
         """
         if status not in VALID_TASK_STATUSES:
             raise ValueError(
@@ -564,6 +670,9 @@ class TaskBoard:
         task = next((t for t in data["tasks"] if t["task_id"] == task_id), None)
         if task is None:
             return False
+
+        if status in ("in_progress", "assigned"):
+            self._check_template_gate(data, task, decision_id)
 
         now = _now()
         task["status"] = status
@@ -595,12 +704,13 @@ class TaskBoard:
         self._save(data)
         return True
 
-    def assign_task(self, task_id: str, agent_id: str) -> bool:
+    def assign_task(self, task_id: str, agent_id: str, decision_id: Optional[str] = None) -> bool:
         """Assign a task to an agent and set status to 'assigned'."""
         data = self._load()
         task = next((t for t in data["tasks"] if t["task_id"] == task_id), None)
         if task is None:
             return False
+        self._check_template_gate(data, task, decision_id)
         task["assigned_to"] = agent_id
         task["status"] = "assigned"
         if task.get("started_at") is None:
@@ -854,6 +964,22 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="Blocker description (for status=blocked)")
     us.add_argument("--actual-effort", default=None,
                     choices=sorted(VALID_EFFORT_TIERS))
+    us.add_argument("--decision-id", default=None,
+                    help="Decision id recording the exception when starting a unit task "
+                         "before the template unit is approved")
+
+    # create-unit / set-unit-stage / units
+    cu = sub.add_parser("create-unit", help="Add a delivery unit (week, chapter, release)")
+    cu.add_argument("--project-id", required=True)
+    cu.add_argument("--unit-json", required=True,
+                    help='JSON: {"unit_id": ..., "title": ..., "template": true|false}')
+    su = sub.add_parser("set-unit-stage", help="Move a unit to a stage")
+    su.add_argument("--project-id", required=True)
+    su.add_argument("--unit-id", required=True)
+    su.add_argument("--stage", required=True, choices=list(UNIT_STAGES))
+    su.add_argument("--decision-id", required=True)
+    un = sub.add_parser("units", help="Print the unit table")
+    un.add_argument("--project-id", required=True)
 
     # list
     ls = sub.add_parser("list", help="List tasks (optional filters)")
@@ -916,13 +1042,31 @@ def main_cli(args=None) -> int:
         print(f"[ok] Created milestone: {ms_id}")
         return 0
 
+    if ns.command == "create-unit":
+        print(f"[ok] Created unit: {board.create_unit(json.loads(ns.unit_json))}")
+        return 0
+
+    if ns.command == "set-unit-stage":
+        board.set_unit_stage(ns.unit_id, ns.stage, ns.decision_id)
+        print(f"[ok] {ns.unit_id} -> {ns.stage} ({ns.decision_id})")
+        return 0
+
+    if ns.command == "units":
+        print("\n".join(format_unit_table(board.read_units())) or "[none] No units.")
+        return 0
+
     if ns.command == "update-status":
-        found = board.update_status(
-            ns.task_id, ns.status,
-            notes=ns.notes,
-            blocker_description=ns.blocker,
-            actual_effort=ns.actual_effort,
-        )
+        try:
+            found = board.update_status(
+                ns.task_id, ns.status,
+                notes=ns.notes,
+                blocker_description=ns.blocker,
+                actual_effort=ns.actual_effort,
+                decision_id=ns.decision_id,
+            )
+        except ValueError as e:
+            print(f"[error] {e}", file=sys.stderr)
+            return 1
         if found:
             print(f"[ok] {ns.task_id} -> {ns.status}")
         else:

@@ -19,6 +19,7 @@ Usage as CLI:
     uv run python core/handoff_engine.py show --handoff-id ho-proj-YYYYMMDD-NNN-session-scheduler-001 --project-id proj-YYYYMMDD-NNN-session-scheduler
 """
 
+import functools
 import sys
 import json
 import logging
@@ -29,8 +30,6 @@ from typing import Optional
 import yaml
 
 from core.paths import mas_root
-ROOT = mas_root()
-
 from .shared_state_manager import SharedStateManager
 from core.engine.audit_logger import get_logger
 from core.engine.checkpoint_writer import CheckpointWriter
@@ -40,6 +39,7 @@ from core.utils.wire_protocol import (
     normalize_handoff_payload,
 )
 
+ROOT = mas_root()
 logger = logging.getLogger(__name__)
 
 _wire_validator = _WireValidator()
@@ -144,6 +144,43 @@ def _detect_consecutive_return(
     return None
 
 
+def _emit(sm: SharedStateManager, actor: str, action_type: str, intent: str,
+          **kwargs) -> None:
+    """Record an event; inside ``sm.staged()`` it joins the open transaction."""
+    stage = sm.stage
+    if stage is None:
+        from core.engine.event_recorder import EventRecorder
+        EventRecorder().record_simple(
+            project_id=sm.project_id, actor=actor, action_type=action_type,
+            intent=intent, **kwargs,
+        )
+        return
+    payload = {**(kwargs.get("payload") or {}), "actor": actor}
+    if kwargs.get("phase") is not None:
+        payload["phase"] = kwargs["phase"]
+    stage.events.append({
+        "agent_id": actor, "action_type": action_type, "intent": intent,
+        "result_shape": kwargs.get("result_shape") or "", "payload": payload,
+    })
+
+
+def _after_commit(sm: SharedStateManager, callback) -> None:
+    """Run ``callback`` now, or once the staged transaction has committed."""
+    if sm.stage is None:
+        callback()
+    else:
+        sm.stage.after.append(callback)
+
+
+def _one_commit(method):
+    """Run a handoff operation in one ``sm.staged()`` commit; inside an ingest it joins that stage."""
+    @functools.wraps(method)
+    def wrapper(self, sm, *args, **kwargs):
+        with sm.staged():
+            return method(self, sm, *args, **kwargs)
+    return wrapper
+
+
 class HandoffEngine:
     """
     Manages formal agent-to-agent handoffs.
@@ -175,6 +212,7 @@ class HandoffEngine:
 
     # --- CREATE ---
 
+    @_one_commit
     def create(
         self,
         sm: SharedStateManager,
@@ -311,14 +349,9 @@ class HandoffEngine:
 
         # Persist to SQLite event log via typed EventRecorder (non-fatal)
         try:
-            from core.engine.event_recorder import EventRecorder
-            EventRecorder().record_simple(
-                project_id=sm.project_id,
-                actor=from_agent,
-                action_type="handoff_created",
-                intent=task_description,
-                phase=phase,
-                result_shape="handoff",
+            _emit(
+                sm, from_agent, "handoff_created", task_description,
+                phase=phase, result_shape="handoff",
                 payload={"handoff_id": handoff_id, "to_agent": to_agent},
             )
         except Exception as exc:
@@ -327,17 +360,14 @@ class HandoffEngine:
         # Lint handoff summary for verbosity/compliance (non-fatal, never blocks)
         try:
             from core.engine.output_linter import OutputLinter, check_default_task_text
-            from core.engine.event_recorder import EventRecorder
             summary = payload.get("summary", "")
             findings = list(check_default_task_text(task_description, handoff_id))
             if summary:
                 findings += OutputLinter().lint(summary, agent_id=from_agent).findings
             if findings:
-                EventRecorder().record_simple(
-                    project_id=sm.project_id,
-                    actor=from_agent,
-                    action_type="output_lint",
-                    intent=f"Lint check on handoff {handoff_id} summary",
+                _emit(
+                    sm, from_agent, "output_lint",
+                    f"Lint check on handoff {handoff_id} summary",
                     payload={"findings": findings, "handoff_id": handoff_id},
                 )
         except Exception as exc:
@@ -407,12 +437,10 @@ class HandoffEngine:
                 break
         if not found:
             return False
-        from core.engine.shared_state_manager import dump_yaml
-        with open(sm.state_path, "w", encoding="utf-8") as f:
-            dump_yaml(state, f, default_flow_style=False,
-                      allow_unicode=True, sort_keys=False)
+        sm._save(state)
         return True
 
+    @_one_commit
     def accept(self, sm: SharedStateManager, handoff_id: str,
                follow_up_questions: Optional[list] = None) -> bool:
         """Accept a pending handoff. Returns True on success."""
@@ -432,19 +460,18 @@ class HandoffEngine:
                 to_agent="",
                 status=status,
             )
-            try:
-                CheckpointWriter(sm.project_id).write()
-            except Exception as exc:
-                logger.debug("checkpoint write failed on accept (non-blocking): %s", exc)
+            def _write_checkpoint() -> None:
+                try:
+                    CheckpointWriter(sm.project_id).write()
+                except Exception as exc:
+                    logger.debug("checkpoint write failed on accept (non-blocking): %s", exc)
+
+            _after_commit(sm, _write_checkpoint)
 
             # Persist to SQLite event log via typed EventRecorder (non-fatal)
             try:
-                from core.engine.event_recorder import EventRecorder
-                EventRecorder().record_simple(
-                    project_id=sm.project_id,
-                    actor="system",
-                    action_type="handoff_accepted",
-                    intent=f"{handoff_id} status={status}",
+                _emit(
+                    sm, "system", "handoff_accepted", f"{handoff_id} status={status}",
                     payload={"handoff_id": handoff_id, "status": status},
                 )
             except Exception as exc:
@@ -493,12 +520,14 @@ class HandoffEngine:
                         prompt_tokens=int(tu.get("prompt_tokens", 0) or 0),
                         completion_tokens=int(tu.get("completion_tokens", 0) or 0),
                         total_tokens=int(tu.get("total_tokens", 0) or 0),
+                        cached_input_tokens=int(tu.get("cached_input_tokens", 0) or 0),
                     )
             except Exception as exc:
                 logger.debug("token auto-capture on accept failed (non-blocking): %s", exc)
 
         return ok
 
+    @_one_commit
     def reject(self, sm: SharedStateManager, handoff_id: str,
                reason: str) -> bool:
         """Reject a pending handoff. Returns True on success."""
@@ -516,12 +545,8 @@ class HandoffEngine:
                 reason=reason,
             )
             try:
-                from core.engine.event_recorder import EventRecorder
-                EventRecorder().record_simple(
-                    project_id=sm.project_id,
-                    actor="system",
-                    action_type="handoff_rejected",
-                    intent=f"{handoff_id} reason={reason}",
+                _emit(
+                    sm, "system", "handoff_rejected", f"{handoff_id} reason={reason}",
                     payload={"handoff_id": handoff_id, "reason": reason},
                 )
             except Exception as exc:
@@ -535,6 +560,7 @@ class HandoffEngine:
         status = ((handoff or {}).get("acceptance") or {}).get("status")
         return status == "pending"
 
+    @_one_commit
     def complete(self, sm: SharedStateManager, handoff_id: str,
                  completed_by: str) -> bool:
         """Mark a pending handoff completed by the handoff that answered it."""
@@ -548,12 +574,9 @@ class HandoffEngine:
         )
         if ok:
             try:
-                from core.engine.event_recorder import EventRecorder
-                EventRecorder().record_simple(
-                    project_id=sm.project_id,
-                    actor="system",
-                    action_type="handoff_completed",
-                    intent=f"{handoff_id} completed by {completed_by}",
+                _emit(
+                    sm, "system", "handoff_completed",
+                    f"{handoff_id} completed by {completed_by}",
                     payload={"handoff_id": handoff_id,
                              "completed_by_handoff": completed_by},
                 )
@@ -561,6 +584,7 @@ class HandoffEngine:
                 logger.debug("complete event recording failed (non-blocking): %s", exc)
         return ok
 
+    @_one_commit
     def expire(self, sm: SharedStateManager, handoff_id: str, reason: str) -> bool:
         """Set a pending handoff to expired with a reason. Never touches other statuses."""
         if not self._is_pending(sm, handoff_id):

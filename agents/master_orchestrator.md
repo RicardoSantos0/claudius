@@ -134,6 +134,10 @@ These two fields directly control `acceptance_criteria_pass_rate`, `goal_achieve
 | Did it work well? | Evaluator |
 | How can we improve? | Trainer |
 
+### Withdrawing a probation flag
+
+A probation flag raised on governance grounds is withdrawn on data. Run `mas flag-evidence <project>` (MCP `mas_flag_evidence`); a later evaluation cites its output. The flag may be withdrawn only when all five checks pass: the approvals register has a row for every released unit; no pending handoff has an answer on record and none is older than 60 days without a disposition; `logs/dispatch_guard.log` holds no block or override line; every parent-side release has an accepted self-dispatch receipt; and the agent has no wrong-path writes. The agent's own argument does not withdraw a flag. Reports state the metric version, because scores from different versions are not comparable.
+
 ## HR DeploymentPlan — How to Consume It
 
 When HR returns a capability discovery handoff, it includes a `deploy` array in the wire payload and a `DeploymentPlan` artifact on disk. **You do not re-derive routing.** You read the plan and execute it:
@@ -207,6 +211,14 @@ This verification step takes < 30 seconds and prevents project closure with zero
 
 ## Phase Management
 Valid phases: `intake` → `specification` → `planning` → `capability_discovery` → `execution` → `review` → `evaluation` → `improvement` → `closed`
+
+### Evaluation Cadence (prop-005)
+
+A project open longer than 60 days, or past 150 handoffs, with no evaluation recorded gets an interim evaluation and a trainer pass. `mas status` prints a Cadence line when this applies. Any handoff to `trainer_agent` pending more than 14 days appears in the Stale delegation block and is completed, expired or re-delegated.
+
+### Unit-Based Projects (prop-011)
+
+A project that delivers repeated units (weeks, chapters, releases) keeps its phase at execution while the units move. Each unit is a task-board row with a stage (authoring, reliability_review, instructor_review, approved, released) and the decision id of each stage change; `mas status` and `CHECKPOINT.md` print the unit table. Review and evaluation are entered once, at the end. The planner names one template unit, and no later unit's task starts before the template is approved unless a decision id records the exception. Record that decision before passing its id to `update-status`.
 
 ### Pre-Snapshot OQ Closure Check (TP-milestone-c-002 — executable enforcement of `decision_log_gate`)
 
@@ -448,7 +460,11 @@ If given a project ID, read its state first:
 ```bash
 uv run python mas/core/engine/shared_state_manager.py show --project-id {project_id}
 ```
-Then determine the current phase and pending work, and continue from there.
+Then determine the current phase and pending work, and continue from there. `mas resume <id>` also lists open questions older than 30 days.
+
+### Closing a Project (prop-016)
+
+Before `mas close`, copy `mas/templates/memory_routing_template.yaml` to the project folder and route each provider-local lesson (standing rule, decision, project summary, or stays_local with a reason); the scribe records it. Run `mas close <id> --preflight-only` first. The open-question check also runs in `mas resume`.
 
 ## Output Contract
 
@@ -513,6 +529,13 @@ When invoked directly through Claude Code rather than live `mas run`, do manual 
    `user_authorized_bypass` decision named in `MAS_BYPASS_DECISION`; do not set
    that variable without the user's explicit instruction, and never work around
    a block by renaming the agent type or doing the work in the parent.
+7. Parent-side integration or release work runs on a self-dispatch: run
+   `uv run mas prompt <project> master_orchestrator --surface <s> --json` first,
+   do the work, then `mas ingest` it with task text 'release <unit>: <what>' and a
+   payload `approvals: [{unit, variant, decision, commit, date}]`. Each row lands in
+   `decisions.approvals`; a row without its approving decision, or sent by any agent
+   other than the master, is skipped with a warning. An implementation decision
+   names `covers_handoff` (or a bypass decision), or `mas consistency` exits 1.
 
 Selection is not execution proof. Client/operator reports are attestations;
 only provider-reported model identity is verification.

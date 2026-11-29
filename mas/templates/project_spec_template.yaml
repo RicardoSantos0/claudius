@@ -21,6 +21,13 @@ clarified_specification:
   quality_expectations: ""      # Any quality requirements?
   prior_art: ""                 # Has anything similar been done?
 
+  # --- CLIENT-ARTIFACT FIELDS (all five required; write "none" if truly none) ---
+  house_conventions: []         # Conventions the client's work already follows
+  artifact_stated_rules: []     # Rules stated in the client's own materials (see intake/client_artifacts.yaml)
+  shared_artifact_coupling: []  # Each shared artifact and every consumer of it
+  hard_budget: []               # Hard limits: time, cost, tokens, reading load
+  must_not_change: []           # Files, interfaces or behaviour that must stay as they are
+
   # --- INTAKE METADATA ---
   unresolved_ambiguities: []    # Items the user refused to clarify
   assumptions_made: []          # Assumptions the Inquirer made

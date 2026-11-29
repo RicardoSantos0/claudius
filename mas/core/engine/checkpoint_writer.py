@@ -22,7 +22,6 @@ import sys
 import argparse
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 import yaml
 
@@ -110,8 +109,8 @@ class CheckpointWriter:
             "",
             "## Identity",
             "",
-            f"| Field         | Value |",
-            f"|---------------|-------|",
+            "| Field         | Value |",
+            "|---------------|-------|",
             f"| Project ID    | `{project_id}` |",
             f"| Request ID    | `{request_id}` |",
             f"| Status        | `{status}` |",
@@ -171,8 +170,8 @@ class CheckpointWriter:
                 raw_payload = _wire_decoder.decode(raw_payload)
             summary = raw_payload.get("summary", "—") if raw_payload else "—"
             lines += [
-                f"| Field     | Value |",
-                f"|-----------|-------|",
+                "| Field     | Value |",
+                "|-----------|-------|",
                 f"| ID        | `{ho_id}` |",
                 f"| From      | `{frm}` |",
                 f"| To        | `{to}` |",
@@ -200,6 +199,13 @@ class CheckpointWriter:
             lines.append("")
         else:
             lines += ["_No pending handoffs._", ""]
+
+        # Delivery units (prop-011)
+        from core.engine.task_board import format_unit_table, load_units
+
+        unit_lines = format_unit_table(load_units(self.project_dir / "execution" / "task_board.yaml"))
+        if unit_lines:
+            lines += ["## Delivery Units", "", *unit_lines, ""]
 
         # Stale delegation (prop-002)
         from core.engine.lifecycle_guard import (

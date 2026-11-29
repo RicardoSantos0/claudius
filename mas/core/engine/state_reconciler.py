@@ -97,9 +97,23 @@ def _existing_reconcile_keys(conn, project_id: str) -> set[str]:
     return keys
 
 
+def foreign_owner(state: dict) -> str | None:
+    """The owner_machine value when another machine owns the project (topology B), else None."""
+    from core.engine.project_handover import OwnerMachineError, assert_owner
+    try:
+        assert_owner("", state)
+    except OwnerMachineError:
+        return state["core_identity"]["owner_machine"]
+    return None
+
+
 def reconcile_project(project_id: str, state: dict, db_path: Path = DB_PATH,
                       dry_run: bool = False) -> dict:
-    """Synthesize missing canonical events for one project. Returns a summary dict."""
+    """Synthesize missing canonical events for one project. Returns a summary dict.
+
+    A project owned by another machine gets nothing: its events travel in the handover."""
+    if foreign_owner(state):
+        return {"project_id": project_id, "added": 0, "kinds": []}
     ci = state.get("core_identity", {}) or {}
     wf = state.get("workflow", {}) or {}
     decisions = (state.get("decisions", {}) or {}).get("decision_log", []) or []
@@ -171,20 +185,92 @@ def reconcile_project(project_id: str, state: dict, db_path: Path = DB_PATH,
             "kinds": sorted({p[1] for p in planned})}
 
 
+def active_db_path() -> Path:
+    """The configured SQLite store (an explicit path would bypass MAS_SQLITE_FALLBACK_URL)."""
+    from core.engine.store_guard import configured_db_path
+    return configured_db_path() or DB_PATH
+
+
+def migrated_row(project_id: str) -> dict | None:
+    """The SQL row of a migrated project (render hash recorded), else None."""
+    from core.db import get_shared_state_row
+    try:
+        row = get_shared_state_row(project_id)
+    except Exception:
+        return None
+    return row if row and row["render_hash"] is not None else None
+
+
+def render_drift(project_id: str, projects_root: Path = PROJECTS_DIR) -> str | None:
+    """Why the rendered files no longer match the row, or None when they match.
+
+    Only a migrated project can drift. A project whose rendered files are all
+    absent is not drifting: SQL is the authority and the next write re-renders.
+    """
+    from core.engine.shared_state_manager import SharedStateManager
+
+    row = migrated_row(project_id)
+    if row is None or foreign_owner(row["state"] or {}):
+        return None
+    sm = SharedStateManager(project_id, projects_root=projects_root)
+    if not (sm.state_path.exists() or sm._decision_log_path().exists()):
+        return None
+    if sm.rendered_hash() == row["render_hash"]:
+        return None
+    return "shared_state.yaml or decisions/decision_log.yaml differs from the SQL render"
+
+
+def repair_render(project_id: str, projects_root: Path = PROJECTS_DIR) -> list[Path]:
+    """Re-render both files from the row; `_render` keeps the hand-edited copies.
+
+    Returns the saved copies. SQL is the authority, so a hand edit is never
+    read back; the copy lets the operator move a wanted change in through MCP
+    or `mas state import`.
+    """
+    from core.engine.shared_state_manager import SharedStateManager
+
+    from core.engine.project_handover import assert_owner, delivered_state
+
+    sm = SharedStateManager(project_id, projects_root=projects_root)
+    state = sm.load()
+    assert_owner(project_id, delivered_state(sm, state))
+    return sm._render(state, sm._version)
+
+
+def repair_debt(project_id: str, state: dict, db_path: Path | None = None,
+                projects_root: Path = PROJECTS_DIR) -> dict:
+    """Everything `mas sync` would repair: missing events and render drift."""
+    db_path = db_path or active_db_path()
+    res = reconcile_project(project_id, state, db_path=db_path, dry_run=True)
+    drift = render_drift(project_id, projects_root)
+    return {"events": res["added"], "kinds": res["kinds"], "render_drift": drift,
+            "total": res["added"] + (1 if drift else 0)}
+
+
+def _authoritative_state(project_id: str, state_file: str) -> dict | None:
+    """SQL state for a migrated project, else the YAML file; None when neither."""
+    row = migrated_row(project_id)
+    if row is not None:
+        return row["state"] or {}
+    if not os.path.exists(state_file):
+        return None
+    try:
+        with open(state_file, encoding="utf-8") as f:
+            return yaml.safe_load(f) or {}
+    except Exception:
+        return None
+
+
 def reconcile_all(db_path: Path = DB_PATH, dry_run: bool = False,
                   projects_dir: Path = PROJECTS_DIR) -> dict:
-    """Reconcile every project folder that has a shared_state.yaml. Returns a summary."""
+    """Reconcile every project with state (YAML, or a migrated SQL row). Returns a summary."""
     from core.utils.config import iter_project_dirs
     results = []
     for d in iter_project_dirs(projects_root=projects_dir):  # flat + family-nested
-        sy = os.path.join(str(d), "shared_state.yaml")
-        if not os.path.exists(sy):
-            continue
-        try:
-            state = yaml.safe_load(open(sy, encoding="utf-8")) or {}
-        except Exception:
-            continue
         pid = d.name
+        state = _authoritative_state(pid, os.path.join(str(d), "shared_state.yaml"))
+        if state is None:
+            continue
         results.append(reconcile_project(pid, state, db_path=db_path, dry_run=dry_run))
 
     total_added = sum(r.get("added", 0) for r in results)

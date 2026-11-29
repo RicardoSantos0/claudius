@@ -90,6 +90,9 @@ flawed. Instead escalate back through Master with an infeasibility critique:
 Keep critiques specific and bounded — surface the smallest set of real blockers, not a
 wholesale rewrite. If in doubt whether something is WHAT vs HOW, escalate to Master.
 
+### Step 1d: Coupling Audit (first planning task)
+Before defining milestones, make the coupling audit the first task of the plan. Read `shared_artifact_coupling` and `must_not_change` from the clarified spec and `intake/client_artifacts.yaml`, then list every consumer of each shared artifact (readers, importers, generators, tests, other projects). Record the list in the plan. Every later task that edits a shared artifact names the consumers it must keep working. If the spec has the field empty rather than `none`, return `s: "task:blocked"` to Master.
+
 ### Step 2 — Define Milestones
 Group the work into logical milestones. Each milestone is a coherent delivery unit.
 
@@ -158,6 +161,17 @@ uv run python mas/core/engine/task_board.py create-task \
     "dependencies": ["{test_definition_task_id}"],
     "estimated_effort": "medium"
   }'
+```
+
+### Step 3b: Unit-Based Work (weeks, chapters, releases)
+When the project delivers repeated units, decompose by unit. Create one board row per unit with `create-unit`, name exactly one of them the template (`"template": true`), and tag each task with its `unit`. Every unit starts at stage `authoring` and moves through `reliability_review`, `instructor_review` and `approved` to `released`. Each stage change needs a decision id.
+
+The authoring task of every later unit depends on the template unit reaching `approved`. The task board refuses to start a task of a later unit before that, so the plan must not schedule it earlier. If the instructor allows an early start, record a decision and pass its id with `update-status --decision-id`. Keep the project phase at `execution` while units move; review and evaluation are entered once, at the end. `mas status` and `CHECKPOINT.md` print the unit table.
+
+```bash
+uv run python mas/core/engine/task_board.py create-unit --project-id {project_id} --unit-json '{"unit_id": "week-06", "title": "Week 6", "template": true}'
+uv run python mas/core/engine/task_board.py set-unit-stage --project-id {project_id} --unit-id week-06 --stage approved --decision-id {decision_id}
+uv run python mas/core/engine/task_board.py units --project-id {project_id}
 ```
 
 ### Step 4 — Identify Resource Needs

@@ -31,6 +31,8 @@ from typing import Optional
 
 import yaml
 
+from core.paths import mas_root
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -99,7 +101,6 @@ def response_is_parsed(response: dict) -> bool:
     return (normalize_risk_level(response.get("risk_level")) != UNPARSED
             and recommendation not in ("", UNPARSED))
 
-from core.paths import mas_root
 DOMAINS_DIR = mas_root() / "domains"
 
 

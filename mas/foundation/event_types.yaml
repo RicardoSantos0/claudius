@@ -40,6 +40,11 @@ event_types:
     - shared_state_written
     - shared_state_rebuilt
     - snapshots_cleaned
+    - registry_reprojected
+    - state_imported
+    - project_handed_over
+    - project_handover_imported
+    - close_forced
 
   quality:
     - output_lint
