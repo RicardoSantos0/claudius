@@ -83,6 +83,16 @@ _AGENT_EVAL = _load_eval_policy().get("agent_evaluation", {})
 EXEMPLARY_THRESHOLD = float(_AGENT_EVAL.get("exemplary_threshold", 90.0))  # flag exemplary
 PROBATION_THRESHOLD = float(_AGENT_EVAL.get("probation_threshold", 60.0))  # recommend probation
 
+# prop-007: version of the governance metric, stated in every report it feeds, so a
+# re-scored past project is never compared silently against an earlier score.
+_GOVERNANCE = _load_eval_policy().get("governance_compliance", {}) or {}
+METRIC_VERSION = int(_GOVERNANCE.get("metric_version", 2))
+VIOLATION_PENALTY = float(_GOVERNANCE.get("violation_penalty", 7.5))
+WARNING_PENALTY = float(_GOVERNANCE.get("warning_penalty", 2.5))
+_FLOOR = _AGENT_EVAL.get("evidence_floor", {}) or {}
+EVIDENCE_FLOOR_TASKS = int(_FLOOR.get("tasks", 5))
+EVIDENCE_FLOOR_HANDOFFS = int(_FLOOR.get("handoffs", 10))
+
 
 # ---------------------------------------------------------------------------
 # Canonical decision-record fields (p-005)
@@ -175,6 +185,7 @@ class AgentEvaluation:
     recommendations: list
     exemplary: bool = False   # True if overall_score > EXEMPLARY_THRESHOLD
     recommend_probation: bool = False
+    evidence_note: str = ""   # "insufficient evidence ..." when below the floor
 
     def to_dict(self) -> dict:
         return {
@@ -195,6 +206,7 @@ class AgentEvaluation:
             "recommendations": self.recommendations,
             "exemplary": self.exemplary,
             "recommend_probation": self.recommend_probation,
+            "evidence_note": self.evidence_note,
         }
 
 
@@ -212,10 +224,12 @@ class EvaluationReport:
     # Advisory communication-efficiency dimension (policy weight 0.5; never affects
     # the core score or governance — surfaces token/payload/context efficiency).
     communication_efficiency: dict = field(default_factory=dict)
+    metric_version: int = METRIC_VERSION
 
     def to_dict(self) -> dict:
         return {
             "report_id": self.report_id,
+            "metric_version": self.metric_version,
             "project_id": self.project_id,
             "timestamp": self.timestamp,
             "evaluator": self.evaluator,
@@ -242,6 +256,86 @@ class EvaluationReport:
 # MetricsEngine
 # ---------------------------------------------------------------------------
 
+
+def governance_events(shared_state: dict, project_dir: Path | None = None) -> list[dict]:
+    """Bypass-type events the recorded write rejections never saw (prop-007).
+
+    Three sources: `user_authorized_bypass` decisions and `override` lines in the
+    project's `logs/dispatch_guard.log` (severity "warning", so honest logging stays
+    cheaper than silence); `block` lines in that log and handoffs ingest created
+    without an accepted dispatch receipt (severity "violation"). Path errors live in
+    `_meta.path_errors` and are not read here.
+    """
+    from core.engine.dispatch_guard import BYPASS_SOURCE
+
+    events = []
+    for d in (shared_state.get("decisions") or {}).get("decision_log") or []:
+        if isinstance(d, dict) and d.get("source") == BYPASS_SOURCE:
+            events.append({
+                "kind": "bypass_decision", "severity": "warning",
+                "agent_id": d.get("made_by") or d.get("agent_id") or "master_orchestrator",
+                "ref": str(d.get("decision_id") or d.get("id") or "")})
+    log = project_dir / "logs" / "dispatch_guard.log" if project_dir else None
+    if log and log.is_file():
+        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) < 3 or parts[1] not in ("block", "override"):
+                continue
+            agent = next((p[6:] for p in parts if p.startswith("agent=")), "unknown")
+            events.append({
+                "kind": "guard_" + parts[1],
+                "severity": "violation" if parts[1] == "block" else "warning",
+                "agent_id": agent, "ref": parts[0]})
+    events.extend(receiptless_ingests(shared_state))
+    return events
+
+
+def receiptless_ingests(shared_state: dict) -> list[dict]:
+    """Violation events for handoffs ingest created without an accepted receipt.
+
+    Attributed to the launching agent (`from_agent`, the parent-side master), because
+    the missing self-dispatch is the launcher's gap, not the worker's.
+    """
+    found = []
+    for h in (shared_state.get("workflow") or {}).get("handoff_history") or []:
+        verification = (h.get("payload") or {}).get("dispatch_verification")
+        if isinstance(verification, dict) and not verification.get("accepted"):
+            found.append({
+                "kind": "receiptless_ingest", "severity": "violation",
+                "agent_id": h.get("from_agent") or h.get("from") or "master_orchestrator",
+                "ref": str(h.get("handoff_id") or h.get("id") or "")})
+    return found
+
+
+CRITERION_STATUSES = ("met", "partial", "unmet", "superseded")
+
+
+def criterion_status(criterion: dict) -> str:
+    """A criterion's status: met, partial, unmet or superseded.
+
+    Legacy criteria carry only the boolean ``met`` and default to met or unmet;
+    supersession is never guessed from it (prop-008).
+    """
+    status = str(criterion.get("status") or "").strip().lower()
+    if status == "superseded_in_part":
+        return "partial"
+    if status in CRITERION_STATUSES:
+        return status
+    return "met" if criterion.get("met") is True else "unmet"
+
+
+def _superseded_line(decision_ids: list[str]) -> str:
+    return f" Superseded and excluded: {', '.join(decision_ids)}." if decision_ids else ""
+
+
+def _superseding_ids(entries: list) -> list[str]:
+    """Decision ids behind the superseded or partial criteria, in first-seen order."""
+    ids = [str(e["superseded_by"]) for e in entries
+           if isinstance(e, dict) and e.get("superseded_by")
+           and criterion_status(e) in ("superseded", "partial")]
+    return list(dict.fromkeys(ids))
+
+
 class MetricsEngine:
     """
     Computes evaluation metrics from project and agent data.
@@ -257,6 +351,7 @@ class MetricsEngine:
         success_criteria: list,
         completed_task_descriptions: list,
         task_expected_outputs: list[str] | None = None,
+        superseded_by: list[str] | None = None,
     ) -> MetricResult:
         """
         Score 0-100 based on how many success criteria are evidenced
@@ -305,7 +400,8 @@ class MetricsEngine:
         return MetricResult(
             metric="goal_achievement",
             score=score,
-            evidence=f"{matched}/{len(success_criteria)} criteria evidenced in completed tasks",
+            evidence=(f"{matched}/{len(success_criteria)} criteria evidenced in completed tasks"
+                      + _superseded_line(superseded_by or [])),
             findings="; ".join(evidence_parts),
             exemplary=score > EXEMPLARY_THRESHOLD,
         )
@@ -314,7 +410,9 @@ class MetricsEngine:
         self,
         total_criteria: int,
         passed_criteria: int,
+        superseded_by: list[str] | None = None,
     ) -> MetricResult:
+        """Pass rate over the criteria still owed; the caller leaves superseded ones out."""
         if total_criteria == 0:
             return MetricResult(
                 metric="acceptance_criteria_pass_rate",
@@ -332,6 +430,7 @@ class MetricsEngine:
                 f"Pass rate: {score:.1f}%. "
                 + ("All criteria met." if score == 100.0
                    else f"{total_criteria - passed_criteria} criteria not met.")
+                + _superseded_line(superseded_by or [])
             ),
             exemplary=score > EXEMPLARY_THRESHOLD,
         )
@@ -669,22 +768,32 @@ class MetricsEngine:
         self,
         agent_id: str,
         governance_violations: list,
+        events: list | None = None,
     ) -> MetricResult:
-        """0 violations = 100. Each violation = -20 pts. Minimum: 0."""
-        agent_violations = [v for v in governance_violations if v.get("agent_id") == agent_id]
-        count = len(agent_violations)
-        score = max(0.0, 100.0 - count * 20.0)
+        """0 violations = 100. Each violation = -20 pts, each warning = -5. Minimum: 0.
+
+        `events` are the bypass-type events of `governance_events`, counted for the
+        agent they are attributed to alongside its recorded write rejections.
+        """
+        count = len([v for v in governance_violations if v.get("agent_id") == agent_id])
+        mine = [e for e in events or [] if e.get("agent_id") == agent_id]
+        hard = sum(1 for e in mine if e["severity"] == "violation")
+        count += hard
+        warnings = len(mine) - hard
+        score = max(0.0, 100.0 - count * 20.0 - warnings * 5.0)
 
         findings = (
             f"{count} boundary violation(s) recorded." if count > 0 else "No boundary violations."
         )
+        if warnings:
+            findings += f" {warnings} bypass warning(s)."
 
         return MetricResult(
             metric="boundary_adherence",
             score=score,
             evidence=f"{count} violations for {agent_id}",
             findings=findings,
-            exemplary=(count == 0 and score > EXEMPLARY_THRESHOLD),
+            exemplary=(count == 0 and warnings == 0 and score > EXEMPLARY_THRESHOLD),
         )
 
     # ------------------------------------------------------------------
@@ -874,30 +983,50 @@ class MetricsEngine:
     def score_governance_compliance(
         self,
         governance_violations: list,
+        events: list | None = None,
+        path_errors: int = 0,
     ) -> MetricResult:
         """
-        Measures adherence to MAS governance rules.
-        0 violations = 100. Each violation = -7.5 pts. Minimum: 0.
+        Measures adherence to MAS governance rules (metric version METRIC_VERSION).
+        100 minus 7.5 per violation and 2.5 per warning, minimum 0. Violations are
+        recorded write rejections plus `block` log lines and receipt-less ingests;
+        warnings are bypass decisions and guard overrides. `path_errors` is reported,
+        never scored.
         """
-        count = len(governance_violations) if governance_violations else 0
-        score = max(0.0, 100.0 - count * 7.5)
+        events = events or []
+        violations = list(governance_violations or [])
+        hard = [e for e in events if e["severity"] == "violation"]
+        count = len(violations) + len(hard)
+        warnings = len(events) - len(hard)
+        score = max(0.0, 100.0 - count * VIOLATION_PENALTY - warnings * WARNING_PENALTY)
 
+        by_agent: dict[str, int] = {}
+        for v in violations + hard:
+            a = v.get("agent_id", "unknown") if isinstance(v, dict) else "unknown"
+            by_agent[a] = by_agent.get(a, 0) + 1
         if count == 0:
             findings = "No governance violations."
         else:
-            by_agent: dict[str, int] = {}
-            for v in governance_violations:
-                a = v.get("agent_id", "unknown") if isinstance(v, dict) else "unknown"
-                by_agent[a] = by_agent.get(a, 0) + 1
             parts = [f"{a}: {n}" for a, n in sorted(by_agent.items())]
             findings = f"{count} violation(s) — {', '.join(parts)}"
+        if warnings:
+            findings += f"; {warnings} bypass warning(s)"
+        if path_errors:
+            findings += f"; {path_errors} path error(s) not scored"
 
+        by_kind: dict[str, int] = {}
+        for e in events:
+            by_kind[e["kind"]] = by_kind.get(e["kind"], 0) + 1
         return MetricResult(
             metric="governance_compliance",
             score=round(score, 1),
-            evidence=f"{count} governance_violations recorded",
+            evidence=f"{count} governance_violations recorded"
+            + (f", {warnings} warning(s), metric v{METRIC_VERSION}" if events else ""),
             findings=findings,
-            exemplary=(count == 0),
+            exemplary=(count == 0 and warnings == 0),
+            breakdown={"metric_version": METRIC_VERSION, "violations": count,
+                       "warnings": warnings, "events_by_kind": by_kind,
+                       "path_errors": path_errors},
         )
 
     def score_record_integrity(
@@ -1120,10 +1249,11 @@ class MetricsEngine:
         if isinstance(success_criteria, str):
             success_criteria = [success_criteria]
         # Normalize dict entries (e.g. {"criterion": "..."}) to plain strings
+        superseding = _superseding_ids(success_criteria)
         success_criteria = [
-            c.get("criterion", "") if isinstance(c, dict) else c
+            (c.get("remainder") or c.get("criterion", "")) if isinstance(c, dict) else c
             for c in success_criteria
-            if c
+            if c and not (isinstance(c, dict) and criterion_status(c) == "superseded")
         ]
         success_criteria = [c for c in success_criteria if c]
 
@@ -1154,8 +1284,14 @@ class MetricsEngine:
 
         # Read ACs directly from shared state (most accurate; avoids stale filesystem reads)
         ac_list = pd_data.get("acceptance_criteria") or []
-        total_ac = len(ac_list)
-        passed_ac = sum(1 for ac in ac_list if ac.get("met") is True)
+        # prop-008: superseded criteria leave the denominator; a partial one is
+        # scored on its remainder, which passes while the criterion's met flag is true.
+        ac_superseded = _superseding_ids(ac_list)
+        ac_active = [ac for ac in ac_list if criterion_status(ac) != "superseded"]
+        total_ac = len(ac_active)
+        passed_ac = sum(1 for ac in ac_active if criterion_status(ac) == "met"
+                        or (criterion_status(ac) == "partial" and ac.get("met") is True))
+        superseding = list(dict.fromkeys(superseding + ac_superseded))
 
         # Fallback: estimate from filesystem product_plan.yaml if shared state has no ACs
         if total_ac == 0:
@@ -1180,7 +1316,8 @@ class MetricsEngine:
                 "Marked not_applicable until explicit verification or performance evidence is recorded.",
             ))
         else:
-            metrics.append(self.score_goal_achievement(success_criteria, completed_descs, task_outputs))
+            metrics.append(self.score_goal_achievement(
+                success_criteria, completed_descs, task_outputs, superseded_by=superseding))
 
         if total_ac > 0 and not outcome_evidence:
             metrics.append(self._evidence_required_metric(
@@ -1189,7 +1326,8 @@ class MetricsEngine:
                 "Marked not_applicable until acceptance criteria are backed by explicit verification evidence.",
             ))
         else:
-            metrics.append(self.score_acceptance_criteria_pass_rate(total_ac, passed_ac))
+            metrics.append(self.score_acceptance_criteria_pass_rate(
+                total_ac, passed_ac, superseded_by=superseding))
 
         # prop-TP-042: test_drift_detection — opt-in via shared_state.
         # When evaluator (or master) populates
@@ -1208,7 +1346,9 @@ class MetricsEngine:
             self.score_documentation_completeness(project_dir, shared_state),
             self.score_phase_efficiency(handoff_history),
             self.score_decision_quality(decision_log),
-            self.score_governance_compliance(governance_violations),
+            self.score_governance_compliance(
+                governance_violations, governance_events(shared_state, project_dir),
+                len(meta.get("path_errors") or [])),
             self.score_record_integrity(handoff_history),
             self.score_test_drift_detection(changed_files, coverage_mappings),
         ])
@@ -1220,8 +1360,17 @@ class MetricsEngine:
         agent_id: str,
         shared_state: dict,
         task_board_data: dict,
+        apply_floor: bool = False,
+        project_dir: Path | None = None,
     ) -> "AgentEvaluation":
-        """Compute all agent-level metrics for one agent."""
+        """Compute all agent-level metrics for one agent.
+
+        prop-007: handoff_quality is not applicable in manual mode (the default; a
+        state whose `_meta.execution_mode` is "autonomous" keeps it). With
+        `apply_floor`, an agent below EVIDENCE_FLOOR_TASKS board tasks and
+        EVIDENCE_FLOOR_HANDOFFS handoffs gets "insufficient evidence" and neither
+        the exemplary nor the probation flag.
+        """
         wf = shared_state.get("workflow", {})
         meta = shared_state.get("_meta", {})
 
@@ -1229,23 +1378,44 @@ class MetricsEngine:
         violations = meta.get("governance_violations", [])
         tasks = task_board_data.get("tasks", [])
 
+        handoffs = self.score_handoff_quality(agent_id, handoff_history)
+        if meta.get("execution_mode") != "autonomous":
+            handoffs = MetricResult(
+                metric="handoff_quality", score=-1.0, mode="not_applicable",
+                evidence="Not applicable in claude_code_manual mode",
+                findings="Manual-mode handoffs are created by ingest; acceptance says nothing "
+                         "about the agent. Excluded from the average.")
         metrics = [
             self.score_task_completion_rate(agent_id, tasks),
-            self.score_handoff_quality(agent_id, handoff_history),
-            self.score_boundary_adherence(agent_id, violations),
+            handoffs,
+            self.score_boundary_adherence(
+                agent_id, violations, governance_events(shared_state, project_dir)),
         ]
 
         overall = self.aggregate_agent_score(metrics)
+        live = [m for m in metrics if m.mode != "not_applicable"]
 
-        strengths = [m.metric for m in metrics if m.score >= 80.0]
-        issues = [m.metric for m in metrics if m.score < 60.0]
+        strengths = [m.metric for m in live if m.score >= 80.0]
+        issues = [m.metric for m in live if m.score < 60.0]
 
         recommendations = []
-        for m in metrics:
+        for m in live:
             if m.score < 60.0:
                 recommendations.append(f"Improve {m.metric}: {m.findings}")
         if overall > EXEMPLARY_THRESHOLD:
             recommendations.append("Consider promoting to T0_core or using as reference implementation")
+
+        exemplary = overall > EXEMPLARY_THRESHOLD
+        probation = overall < PROBATION_THRESHOLD
+        note = ""
+        n_tasks = sum(1 for t in tasks if t.get("assigned_to") == agent_id)
+        n_handoffs = sum(1 for h in handoff_history
+                         if agent_id in (h.get("from_agent"), h.get("to_agent")))
+        if apply_floor and n_tasks < EVIDENCE_FLOOR_TASKS and n_handoffs < EVIDENCE_FLOOR_HANDOFFS:
+            note = (f"insufficient evidence: {n_tasks} board task(s) and {n_handoffs} handoff(s); "
+                    f"a flag needs {EVIDENCE_FLOOR_TASKS} tasks or {EVIDENCE_FLOOR_HANDOFFS} handoffs")
+            exemplary = probation = False
+            recommendations = [r for r in recommendations if not r.startswith("Consider promoting")]
 
         return AgentEvaluation(
             agent_id=agent_id,
@@ -1254,8 +1424,9 @@ class MetricsEngine:
             strengths=strengths,
             issues=issues,
             recommendations=recommendations,
-            exemplary=overall > EXEMPLARY_THRESHOLD,
-            recommend_probation=overall < PROBATION_THRESHOLD,
+            exemplary=exemplary,
+            recommend_probation=probation,
+            evidence_note=note,
         )
 
     def produce_report(
@@ -1278,7 +1449,8 @@ class MetricsEngine:
         overall_project = self.aggregate_project_score(project_metrics)
 
         agent_evals = [
-            self.evaluate_agent(agent_id, shared_state, task_board_data)
+            self.evaluate_agent(agent_id, shared_state, task_board_data,
+                                apply_floor=True, project_dir=project_dir)
             for agent_id in agents_to_evaluate
         ]
 
@@ -1562,8 +1734,9 @@ def main_cli(args=None) -> int:
         return 0
 
     if ns.command == "score-agent":
-        state, _, board_data = _load_project_data(ns.project_id)
-        result = engine.evaluate_agent(ns.agent_id, state, board_data)
+        state, agent_dir, board_data = _load_project_data(ns.project_id)
+        result = engine.evaluate_agent(ns.agent_id, state, board_data,
+                                       apply_floor=True, project_dir=agent_dir)
         print(f"\nAgent evaluation: {ns.agent_id}")
         for m in result.metrics:
             star = " *" if m.exemplary else ""
@@ -1572,6 +1745,8 @@ def main_cli(args=None) -> int:
         print(f"  Strengths       : {', '.join(result.strengths) or 'none'}")
         print(f"  Issues          : {', '.join(result.issues) or 'none'}")
         print(f"  Exemplary       : {result.exemplary}")
+        if result.evidence_note:
+            print(f"  Evidence        : {result.evidence_note}")
         print(f"  Probation risk  : {result.recommend_probation}")
         return 0
 

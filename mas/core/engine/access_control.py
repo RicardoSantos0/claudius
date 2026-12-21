@@ -35,6 +35,8 @@ ACCESS_CONTROL: dict[str, dict] = {
     "core_identity.updated_at":        {"write": [SYSTEM]},
     "core_identity.current_phase":     {"write": ["master_orchestrator"]},
     "core_identity.status":            {"write": ["master_orchestrator"]},
+    "core_identity.owner_machine":     {"write": [SYSTEM]},
+    "core_identity.handover_count":    {"write": [SYSTEM]},
 
     # === PROJECT DEFINITION ===
     # master_orchestrator is co-owner on all project_definition fields:
@@ -137,6 +139,34 @@ ACCESS_CONTROL: dict[str, dict] = {
     "project.phase":            {"write": ["master_orchestrator"]},
     "project.completed_phases": {"write": ["master_orchestrator", SYSTEM], "mode": "append_only"},
 }
+
+# Wrong paths agents have written to, mapped to the canonical field they meant
+# (prop-006). Suggestion only: a path listed here is still not writable.
+PATH_ALIASES = {
+    "decisions.log":                "decisions.decision_log",
+    "decision_log.decisions":       "decisions.decision_log",
+    "governance.decisions":         "decisions.decision_log",
+    "governance.decision_log":      "decisions.decision_log",
+    "artifacts.artifact_registry":  "artifacts.documents",
+}
+
+
+def suggest_canonical_path(agent_id: str, field_path: str) -> str | None:
+    """Name the canonical field a write to a non-existent path probably meant.
+
+    Returns None when field_path exists, or when no single canonical field the
+    agent may write fits: a listed alias, else the one field the agent owns whose
+    last segment equals the path's last segment. Never writes anything.
+    """
+    if field_path in ACCESS_CONTROL:
+        return None
+    target = PATH_ALIASES.get(field_path)
+    if target is not None:
+        return target if is_authorized(agent_id, target) else None
+    last = field_path.rsplit(".", 1)[-1]
+    matches = [p for p in ACCESS_CONTROL
+               if p.rsplit(".", 1)[-1] == last and is_authorized(agent_id, p)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def is_authorized(agent_id: str, field_path: str) -> bool:

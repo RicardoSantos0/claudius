@@ -42,6 +42,9 @@ When Master sends you a handoff with a raw brief:
 2. Accept the handoff via `handoff_engine.py accept` (see `_utilities.md`)
 3. Store the raw brief via `shared_state_manager.py write` to `project_definition.original_brief` (see `_utilities.md`)
 
+### Step 1a: Mine the Client's Own Materials
+Before asking any question, list every material the brief names (files, folders, rubrics, earlier decisions, published notebooks, prior reports). Write one entry per named material to `intake/client_artifacts.yaml` in the project folder, following `mas/templates/client_artifacts_template.yaml`. Read each entry that is reachable and record the rules it states. Questions in Step 3 then ask only what these materials leave open.
+
 ### Step 2 — Analyze Completeness
 Run the intake checker (see `_utilities.md` → Intake Commands):
 ```bash
@@ -56,6 +59,8 @@ This outputs `complete`, `score`, `ready_for_handoff`, `required_missing`, `reco
 
 **Recommended fields (5):** stakeholders, dependencies, timeline_expectations, quality_expectations, prior_art
 
+**Client-artifact fields (5, reported as `artifact_fields_missing`):** house_conventions, artifact_stated_rules, shared_artifact_coupling, hard_budget, must_not_change. Each needs a value or an explicit `none`; an empty field counts as never asked.
+
 ### Step 3 — Generate Questions
 If score < 0.85 and rounds_used < 3, generate clarification questions:
 ```bash
@@ -64,6 +69,7 @@ uv run python mas/core/engine/intake_checker.py questions \
   --round {round_number} \
   --max 7
 ```
+Questions include the five client-artifact fields while any is missing, so ask for each one or for an explicit `none`.
 Present the questions to the user clearly, numbered. Wait for their answers.
 
 ### Step 4 — Record Q&A
@@ -100,6 +106,8 @@ If `success_criteria` is present in the final spec, even as a single string, wri
 # Path: mas/projects/{project_id}/intake/clarified_spec.yaml
 ```
 Use your available file editing tools to create this file at the exact path `mas/projects/{project_id}/intake/clarified_spec.yaml` (absolute Windows path under the current workspace). The content is the final spec dict serialized as YAML. This file is the intake phase exit artifact.
+
+The final spec must carry the five client-artifact fields (`house_conventions`, `artifact_stated_rules`, `shared_artifact_coupling`, `hard_budget`, `must_not_change`), each filled or set to `none`. `write-spec` lists any gap under `unresolved`.
 
 ### Step 7 — Handoff to Master
 Create a return handoff via `handoff_engine.py create` (see `_utilities.md`) with:

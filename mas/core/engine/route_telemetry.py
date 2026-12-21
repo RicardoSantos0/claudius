@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-from core.utils.log_helpers import DB_PATH
+from core.utils.log_helpers import DB_PATH, connect_readonly
 
 
 ROUTE_TELEMETRY_COLUMNS: tuple[str, ...] = (
@@ -216,6 +216,43 @@ def aggregate_cache_economics(
     return result
 
 
+def query_routes(
+    db_path: str | Path,
+    *,
+    project_id: str | None = None,
+    agent_id: str | None = None,
+    dispatch_id: str | None = None,
+    since: str | None = None,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Route rows, newest first, over a read-only connection.
+
+    A missing database or table answers an empty list, never an error, and the
+    store is never created or migrated by a read.
+    """
+    clauses: list[str] = []
+    params: list[Any] = []
+    for column, value in (
+        ("project_id", project_id), ("agent_id", agent_id), ("dispatch_id", dispatch_id),
+    ):
+        if value:
+            clauses.append(f"{column} = ?")
+            params.append(value)
+    if since:
+        clauses.append("timestamp >= ?")
+        params.append(since)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    try:
+        with connect_readonly(Path(db_path)) as conn:
+            cursor = conn.execute(
+                f"SELECT * FROM route_telemetry {where} ORDER BY id DESC LIMIT ?",
+                [*params, int(limit)],
+            )
+            return [dict(row) for row in cursor.fetchall()]
+    except sqlite3.OperationalError:
+        return []
+
+
 class RouteTelemetryStore:
     """Store and aggregate a strict allowlist of route-call metadata."""
 
@@ -225,7 +262,9 @@ class RouteTelemetryStore:
         self._ensure_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(str(self.db_path))
+        from core.utils.log_helpers import _ClosingConnection
+
+        return sqlite3.connect(str(self.db_path), factory=_ClosingConnection)
 
     def _ensure_schema(self) -> None:
         # Deliberately migrate only this table. Legacy databases may have older
@@ -247,21 +286,25 @@ class RouteTelemetryStore:
             )
 
     def record(self, metadata: Mapping[str, Any]) -> int:
+        with self._connect() as conn:
+            return self.record_on(conn, metadata)
+
+    def record_on(self, conn: sqlite3.Connection, metadata: Mapping[str, Any]) -> int:
+        """Insert one receipt row on ``conn`` and leave the commit to the caller."""
         values = sanitize_route_metadata(metadata)
         values["escalated"] = int(values["escalated"])
         values["success"] = int(values["success"])
         placeholders = ", ".join("?" for _ in ROUTE_TELEMETRY_COLUMNS)
         columns = ", ".join(ROUTE_TELEMETRY_COLUMNS)
-        with self._connect() as conn:
-            cursor = conn.execute(
-                f"INSERT INTO route_telemetry (timestamp, {columns}) "
-                f"VALUES (?, {placeholders})",
-                (
-                    str(metadata.get("timestamp") or datetime.now(timezone.utc).isoformat()),
-                    *(values[name] for name in ROUTE_TELEMETRY_COLUMNS),
-                ),
-            )
-            return int(cursor.lastrowid)
+        cursor = conn.execute(
+            f"INSERT INTO route_telemetry (timestamp, {columns}) "
+            f"VALUES (?, {placeholders})",
+            (
+                str(metadata.get("timestamp") or datetime.now(timezone.utc).isoformat()),
+                *(values[name] for name in ROUTE_TELEMETRY_COLUMNS),
+            ),
+        )
+        return int(cursor.lastrowid)
 
     def aggregate(
         self,

@@ -14,10 +14,10 @@ import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 import yaml
 
+from core.paths import mas_root
 from core.utils.registry_seed import load_frontmatter, skill_identity, split_frontmatter
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,6 @@ except Exception:
     _DB_PATH = None  # type: ignore
     _db_connect = None  # type: ignore
 
-from core.paths import mas_root
 ROOT = mas_root()  # mas/
 REPO_ROOT = ROOT.parent                    # repo root (holds skills/)
 SKILLS_DIR = REPO_ROOT / "skills"

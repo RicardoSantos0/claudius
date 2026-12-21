@@ -50,7 +50,9 @@ def _norm_path(text: str) -> str:
 
 
 def _under(governed: str, text: str) -> bool:
-    return re.search(rf"(?<![\w.-]){re.escape(governed)}(?![\w.-])", text) is not None
+    # A full stop ends the path only when no path character follows it ("x/y. Reply"),
+    # not when it starts an extension ("x/y.txt").
+    return re.search(rf"(?<![\w.-]){re.escape(governed)}(?![\w-])(?!\.[\w-])", text) is not None
 
 
 def roster_agent(agent_type: str, agents_dir: Path) -> str | None:
