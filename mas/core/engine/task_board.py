@@ -35,6 +35,7 @@ import sys
 import json
 import argparse
 import copy
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -222,6 +223,116 @@ def reconcile_plan_with_shared_state(plan: dict, state: dict) -> tuple[dict, dic
     }
 
 
+MIN_SHA_LENGTH = 7
+
+
+def valid_sha(sha: str) -> bool:
+    """A git object name in full or short form: 7 to 64 hexadecimal characters."""
+    return bool(re.fullmatch(r"[0-9a-fA-F]{%d,64}" % MIN_SHA_LENGTH, sha or ""))
+
+
+def same_commit(a: str, b: str) -> bool:
+    """A short sha names the commit a full sha does when it is a prefix of it.
+
+    Both must be at least MIN_SHA_LENGTH characters, so that three characters never match
+    half of a repository, and compare without regard to case.
+    """
+    a, b = (a or "").strip().lower(), (b or "").strip().lower()
+    if not (valid_sha(a) and valid_sha(b)):
+        return False
+    short, long = sorted((a, b), key=len)
+    return long.startswith(short)
+
+
+def release_check(
+    project_id: str,
+    unit_id: str,
+    commit: str,
+    decision_id: str | None = None,
+    projects_root: Path | None = None,
+) -> list[str]:
+    """Every reason a unit may not be released; an empty list means it may. Writes nothing.
+
+    A decision lets a release through only for open findings: it must exist in the decision
+    log, name the unit (its `unit` field, or its id or an alias in the text) and name each open
+    finding id. It never excuses a missing unit, a stage short of
+    approved, or a commit other than the one reviewed.
+    """
+    from core.engine.readers import _leaf_text, _term_pattern
+    from core.engine.shared_state_manager import SharedStateManager
+    from core.utils.config import resolve_project_dir
+
+    project_dir = resolve_project_dir(project_id, projects_root=projects_root)
+    unit = next((u for u in load_units(project_dir / "execution" / "task_board.yaml")
+                 if u.get("unit_id") == unit_id), None)
+    if unit is None:
+        return [f"unit {unit_id} is not on the task board"]
+    reasons: list[str] = []
+    stage = unit.get("stage", "authoring")
+    if stage not in TEMPLATE_READY_STAGES:
+        reasons.append(f"unit {unit_id} is at stage '{stage}', not approved or released")
+    reviewed = unit.get("reviewed_commit")
+    if not valid_sha(commit):
+        reasons.append(f"--commit '{commit}' is not {MIN_SHA_LENGTH} to 64 hex characters")
+    elif not reviewed:
+        reasons.append(
+            f"unit {unit_id} has no reviewed_commit; record the commit the review covered with "
+            f"`python -m core.engine.task_board set-reviewed-commit --project-id {project_id} "
+            f"--unit-id {unit_id} --sha <sha>`"
+        )
+    elif not same_commit(commit, reviewed):
+        reasons.append(f"commit {commit} differs from the reviewed commit {reviewed}")
+    findings = unit.get("open_findings") or []
+    if findings:
+        shown = "; ".join(f"{f.get('id')} ({f.get('file')}): {f.get('text')}" for f in findings)
+        record = None
+        if decision_id:
+            sm = SharedStateManager(project_id, projects_root=projects_root)
+            record = _decision_record(sm.load() if sm.exists() else None, sm.project_dir, decision_id)
+        if record is None:
+            reasons.append(
+                f"{len(findings)} open finding(s): {shown}"
+                + (f"; decision {decision_id} is not in the decision log" if decision_id else
+                   "; close each, or pass --decision naming each id")
+            )
+        else:
+            # What the decision rules, not what it rejected: alternatives are not searched.
+            text = " ".join(_leaf_text(record.get(k)) for k in ("value", "rationale", "related_to"))
+            unnamed = [str(f.get("id")) for f in findings
+                       if not _finding_pattern(str(f.get("id"))).search(text)]
+            names = [str(n) for n in [unit_id, *(unit.get("aliases") or [])]]
+            if str(record.get("unit") or "").strip().lower() not in {n.lower() for n in names} \
+                    and not any(_term_pattern(n).search(text) for n in names):
+                reasons.append(
+                    f"decision {decision_id} does not name unit {unit_id} (its id or an alias), "
+                    f"so it may rule on another unit's findings: {shown}"
+                )
+            if unnamed:
+                reasons.append(
+                    f"decision {decision_id} does not name open finding(s) {', '.join(unnamed)}: {shown}"
+                )
+    return reasons
+
+
+def _finding_pattern(finding_id: str) -> re.Pattern:
+    """The id as a whole token: `f-1` is not named by `f-1-b`, `f-1.2`, `w10-f-1` or `a.f-1`."""
+    return re.compile(rf"(?<![A-Za-z0-9_])(?<![A-Za-z0-9_][-.]){re.escape(finding_id)}(?![A-Za-z0-9_]|[-.][A-Za-z0-9_])", re.I)
+
+
+def _decision_record(state: dict | None, project_dir: Path, decision_id: str) -> dict | None:
+    """The decision with this id from the state, else from the decision log file."""
+    from core.engine.consistency_check import _load_yaml
+
+    sources = [((state or {}).get("decisions") or {}).get("decision_log")]
+    on_disk = _load_yaml(project_dir / "decisions" / "decision_log.yaml")
+    sources.append(on_disk.get("decision_log") if isinstance(on_disk, dict) else on_disk)
+    for log in sources:
+        for entry in log or []:
+            if isinstance(entry, dict) and decision_id in (entry.get("decision_id"), entry.get("id")):
+                return entry
+    return None
+
+
 # ---------------------------------------------------------------------------
 # TaskBoard
 # ---------------------------------------------------------------------------
@@ -238,6 +349,7 @@ class TaskBoard:
             from core.config import get_projects_dir
             projects_root = get_projects_dir()
         from core.utils.config import resolve_project_dir
+        self.projects_root = projects_root
         self.execution_dir = resolve_project_dir(project_id, projects_root=projects_root) / "execution"
         self.board_path = self.execution_dir / "task_board.yaml"
         self.plan_path = self.execution_dir / "execution_plan.yaml"
@@ -520,9 +632,15 @@ class TaskBoard:
         unit_id = unit_data.get("unit_id") or unit_data.get("id")
         if not unit_id:
             raise ValueError(f"unit missing unit_id: {unit_data!r}")
+        aliases = unit_data.get("aliases") or []
+        if isinstance(aliases, str):
+            aliases = [aliases]
+        if not isinstance(aliases, list) or not all(isinstance(a, str) and a.strip() for a in aliases):
+            raise ValueError(f"unit {unit_id}: aliases must be a list of non-empty strings")
         return {
             "unit_id": unit_id,
             "title": unit_data.get("title", ""),
+            "aliases": [a.strip() for a in aliases],
             "template": bool(unit_data.get("template", False)),
             "stage": "authoring",
             "stage_history": [],
@@ -547,6 +665,10 @@ class TaskBoard:
             raise ValueError(f"Invalid stage '{stage}'. Must be one of: {list(UNIT_STAGES)}")
         if not decision_id:
             raise ValueError("A decision id is required for every unit stage change")
+        from core.engine.lifecycle_guard import project_decision_ids
+
+        if decision_id not in project_decision_ids(self.project_id, self.projects_root):
+            raise ValueError(f"Decision {decision_id} is not in the decision log of {self.project_id}")
         data = self._load()
         unit = next((u for u in data.get("units", []) if u["unit_id"] == unit_id), None)
         if unit is None:
@@ -561,10 +683,9 @@ class TaskBoard:
         """Return the unit rows without creating a board file (empty when none)."""
         return load_units(self.board_path)
 
-    @staticmethod
-    def _check_template_gate(data: dict, task: dict, decision_id: Optional[str]) -> None:
+    def _check_template_gate(self, data: dict, task: dict, decision_id: Optional[str]) -> None:
         """Refuse to start a later unit's task before the template unit is approved,
-        unless a decision id records the exception."""
+        unless a decision of the project's log records the exception."""
         unit_id = task.get("unit")
         template = next((u for u in data.get("units", []) if u.get("template")), None)
         if not unit_id or template is None or unit_id == template["unit_id"]:
@@ -577,7 +698,67 @@ class TaskBoard:
                 f"{template['unit_id']} is at stage '{template.get('stage')}', not approved. "
                 "Pass a decision id that records the exception."
             )
+        from core.engine.lifecycle_guard import project_decision_ids
+
+        if decision_id not in project_decision_ids(self.project_id, self.projects_root):
+            raise ValueError(
+                f"Decision {decision_id} is not in the decision log of {self.project_id}; "
+                "record the exception with `mas decide` first."
+            )
         task["exception_decision_id"] = decision_id
+
+    # ------------------------------------------------------------------
+    # Unit findings and the reviewed commit (read by release_check)
+    # ------------------------------------------------------------------
+
+    def _unit(self, data: dict, unit_id: str) -> dict:
+        unit = next((u for u in data.get("units", []) if u["unit_id"] == unit_id), None)
+        if unit is None:
+            raise ValueError(f"Unit not found: {unit_id}")
+        return unit
+
+    def add_finding(self, unit_id: str, finding_id: str, file: str, text: str) -> None:
+        """Open a finding on a unit: an id, the file it concerns and one line."""
+        if not (finding_id and finding_id.strip() and file.strip() and text.strip()):
+            raise ValueError("A finding needs an id, a file and one line of text")
+        if "\n" in text.strip():
+            raise ValueError("A finding is one line")
+        data = self._load()
+        unit = self._unit(data, unit_id)
+        findings = unit.setdefault("open_findings", [])
+        if any(f.get("id") == finding_id for f in findings):
+            raise ValueError(f"Finding {finding_id} is already open on {unit_id}")
+        findings.append({"id": finding_id.strip(), "file": file.strip(), "text": text.strip()})
+        self._save(data)
+
+    def close_finding(self, unit_id: str, finding_id: str, decision_id: str) -> None:
+        """Close an open finding; the decision id of the closure is required."""
+        if not decision_id:
+            raise ValueError("A decision id is required to close a finding")
+        from core.engine.lifecycle_guard import project_decision_ids
+
+        if decision_id not in project_decision_ids(self.project_id, self.projects_root):
+            raise ValueError(f"Decision {decision_id} is not in the decision log of {self.project_id}")
+        data = self._load()
+        unit = self._unit(data, unit_id)
+        findings = unit.get("open_findings") or []
+        found = next((f for f in findings if f.get("id") == finding_id), None)
+        if found is None:
+            raise ValueError(f"Finding {finding_id} is not open on {unit_id}")
+        findings.remove(found)
+        unit.setdefault("closed_findings", []).append(
+            {**found, "closed_by": decision_id, "closed_at": _now()}
+        )
+        self._save(data)
+
+    def set_reviewed_commit(self, unit_id: str, sha: str) -> None:
+        """Record the commit the unit's review covered; a hex sha of 7 to 64 characters."""
+        sha = (sha or "").strip()
+        if not valid_sha(sha):
+            raise ValueError(f"A commit is {MIN_SHA_LENGTH} to 64 hex characters, got '{sha}'")
+        data = self._load()
+        self._unit(data, unit_id)["reviewed_commit"] = sha.lower()
+        self._save(data)
 
     # ------------------------------------------------------------------
     # Tasks
@@ -972,7 +1153,8 @@ def _build_parser() -> argparse.ArgumentParser:
     cu = sub.add_parser("create-unit", help="Add a delivery unit (week, chapter, release)")
     cu.add_argument("--project-id", required=True)
     cu.add_argument("--unit-json", required=True,
-                    help='JSON: {"unit_id": ..., "title": ..., "template": true|false}')
+                    help='JSON: {"unit_id": ..., "title": ..., "aliases": ["Unit One"], '
+                         '"template": true|false}')
     su = sub.add_parser("set-unit-stage", help="Move a unit to a stage")
     su.add_argument("--project-id", required=True)
     su.add_argument("--unit-id", required=True)
@@ -980,6 +1162,21 @@ def _build_parser() -> argparse.ArgumentParser:
     su.add_argument("--decision-id", required=True)
     un = sub.add_parser("units", help="Print the unit table")
     un.add_argument("--project-id", required=True)
+    af = sub.add_parser("add-finding", help="Open a finding on a unit")
+    af.add_argument("--project-id", required=True)
+    af.add_argument("--unit-id", required=True)
+    af.add_argument("--finding-id", required=True)
+    af.add_argument("--file", required=True)
+    af.add_argument("--text", required=True, help="One line")
+    cf = sub.add_parser("close-finding", help="Close an open finding of a unit")
+    cf.add_argument("--project-id", required=True)
+    cf.add_argument("--unit-id", required=True)
+    cf.add_argument("--finding-id", required=True)
+    cf.add_argument("--decision-id", required=True)
+    rc = sub.add_parser("set-reviewed-commit", help="Record the commit a unit's review covered")
+    rc.add_argument("--project-id", required=True)
+    rc.add_argument("--unit-id", required=True)
+    rc.add_argument("--sha", required=True, help="7 to 64 hex characters")
 
     # list
     ls = sub.add_parser("list", help="List tasks (optional filters)")
@@ -1049,6 +1246,21 @@ def main_cli(args=None) -> int:
     if ns.command == "set-unit-stage":
         board.set_unit_stage(ns.unit_id, ns.stage, ns.decision_id)
         print(f"[ok] {ns.unit_id} -> {ns.stage} ({ns.decision_id})")
+        return 0
+
+    if ns.command == "add-finding":
+        board.add_finding(ns.unit_id, ns.finding_id, ns.file, ns.text)
+        print(f"[ok] {ns.unit_id}: finding {ns.finding_id} open")
+        return 0
+
+    if ns.command == "close-finding":
+        board.close_finding(ns.unit_id, ns.finding_id, ns.decision_id)
+        print(f"[ok] {ns.unit_id}: finding {ns.finding_id} closed ({ns.decision_id})")
+        return 0
+
+    if ns.command == "set-reviewed-commit":
+        board.set_reviewed_commit(ns.unit_id, ns.sha)
+        print(f"[ok] {ns.unit_id}: reviewed commit {ns.sha.lower()}")
         return 0
 
     if ns.command == "units":

@@ -142,7 +142,9 @@ mas status  <project-id>              # Current phase [lite], owner, pending han
 mas resume  <project-id>              # Resume summary + next action; lists open questions older than 30 days
 mas state   <project-id>              # Full shared state dump
 mas pending <project-id>              # Unresolved handoffs
-mas decide  <project-id> --value … --rationale … [--alternative …] [--related-to …]  # Record a decision in both stores (MCP: mas_decide)
+mas decide  <project-id> --value … --rationale … --source <instructor|master_orchestrator|user_authorized_bypass|measurement> [--unit <unit>] [--supersedes-acceptance <id>[:<remainder>] …] [--criteria-unchanged] [--alternative …] [--related-to …]  # Record a decision in both stores (MCP: mas_decide)
+mas approve-plan <project-id> --decision <id>  # Record the master's approval in the execution plan (MCP: mas_approve_plan)
+mas release-check <project-id> --unit <id> --commit <sha> [--decision <id>]  # Read-only check before a unit is published; exits 1 with every reason (MCP: mas_release_check)
 mas consistency <project-id> [--json]  # Store drift check; exits 1 on a finding above low severity
 mas state import --from-yaml [<project-id>|--all] [--dry-run]  # Move YAML-authority projects into SQL after an online backup (MCP: mas_state_import)
 mas sync [<project-id>] [--dry-run]    # Repair: add missing events, re-render hand-edited files of a migrated project; skips a project another machine owns (MCP: mas_sync)
@@ -167,6 +169,12 @@ mas projects                         # List project ids (MCP: mas_list_projects)
 mas snapshot <project-id>             # Snapshot state at current phase
 mas roster                            # All registered agents
 mas prompt  <project-id> [agent-id]   # Assemble agent prompt (manual surface mode)
+# mas prompt <project-id> <agent-id> --unit <unit-id> [--mentions <id> ...] adds a Unit Rulings block: every recorded
+# decision naming the unit, one of its aliases (`aliases` on its board row) or a mentioned id, newest first, with any
+# superseding decision. A brief that contradicts a listed decision goes back to the master. The command warns when a
+# project with units serves a delivery agent without --unit, or has no standing-rule register (MCP: mas_prompt and
+# mas_prompt_envelope with unit, mentions).
+# A receipt is verified against the dispatch it names. Several pending handoffs for one agent need --handoff-id.
 
 # Tests
 pytest mas/tests/                     # Full suite
@@ -187,6 +195,12 @@ steps to keep evaluation metrics meaningful:
 - `decisions/decision_log.yaml` is a **flat YAML list** of decision entries (`[]` on init, never a dict). Every append to `decisions.decision_log` writes the file in the same call (write-through, `_flush_decisions_to_disk`) and appends the `decision_recorded` event under the key `mas sync` uses, so `mas sync --dry-run` adds none; the flush reads and rewrites the file as a flat list. If the file write fails, or the file is unreadable (a hand edit left invalid YAML), the append is undone and the error is raised, so a decision is in both stores or in neither; fix the file and append again. Editing either store by hand can still make them diverge. Legacy dict-shape files are tolerated on read for backward compatibility, but writes always normalize to the flat list form.
 
 **Before advancing to execution phase — HARD GATES (missing = 0 score):**
+- [ ] The execution plan is approved (standard mode). The engine refuses the move into execution until
+  `planning/execution_plan.yaml`, or the legacy `execution/` copy when `planning/` has none, reads
+  `approval_status: approved` and names an `approval_decision` that is in the decision log. Record the
+  decision first, then run `mas approve-plan <project-id> --decision <id>`, which writes both fields and
+  today's date and keeps every other byte. `mas run` applies the same gate and stops with
+  `human_escalation`; after the approval, start it again. Lite mode is not gated.
 - [ ] `project_definition.success_criteria` — at least 1 entry (from inquirer spec)
 - [ ] `project_definition.acceptance_criteria` — at least 1 entry per success criterion:
   ```python
@@ -212,12 +226,19 @@ steps to keep evaluation metrics meaningful:
       "rationale": "why",
       "alternatives_considered": ["alt1", "alt2"],
       "recorded_at": datetime.now(timezone.utc).isoformat(),
-      "source": "claude_code_manual",
+      "source": "master_orchestrator",
   })
   ```
-  The documented path is `mas decide <project-id> --value … --rationale … --alternative … --related-to …`
+  The documented path is `mas decide <project-id> --value … --rationale … --source … --alternative … --related-to …`
   (MCP: `mas_decide`), which mints the next numeric id from the higher of both stores
   and writes both. Do not edit `decision_log.yaml` or `shared_state.yaml` by hand.
+  `--source` is required and names who ruled. When a task named in `--related-to` cites
+  criteria still in force, the command refuses and names their ids until the decision gives
+  `--supersedes-acceptance <id>` (retired in whole) or `<id>:<remainder still owed>` (in
+  part), or states `--criteria-unchanged`. The refusal comes before anything is written, and
+  `mas_decide` takes the same parameters. A decision appended without the command is still
+  stored, with a missing source named in the field advisory, and `mas ingest` warns when it
+  drops a refused decision.
 
 **After delivery — mark acceptance criteria met:**
   ```python
@@ -227,9 +248,12 @@ steps to keep evaluation metrics meaningful:
 
 **For `global_graph_contribution`:** After closing a project, key facts (architecture decisions, agent performance patterns, lessons learned) persist to the SQL event store (`mas/data/episodic.db`) and the SQLite `agent_graph` tables read by `prompt_assembler._graph_context()`. (The legacy `graph_memory.py` YAML writer was removed — req-005 / decision d-003.)
 
-**Note:** `handoff_quality` scores 0 in manual mode (no rejection cycle).
-This is expected — the metric is structurally not applicable in manual mode.
-See `evaluation_policy.yaml` → `claude_code_mode_metrics` for scoring guidance.
+**Note:** `handoff_quality` is not applicable in manual mode. The engine leaves it out of the
+weighted agent score, because `mas ingest` creates manual handoffs and their acceptance says
+nothing about the agent; a project with `_meta.execution_mode: autonomous` keeps it. See
+`evaluation_policy.yaml`, `claude_code_mode_metrics`. Each manual ingest also writes one
+`ingest.manual` sample: read it with `mas events <project> --action-type observability.metric`,
+or with the MCP tool `mas_observability_recent`.
 
 ---
 
@@ -289,6 +313,23 @@ than the latest decision. `mas pending <project> --expire-older-than <days>`
 (MCP: `mas_pending` `expire_older_than_days`) sets `expired` with a reason and
 prints each handoff it touched; it never changes accepted or completed ones.
 
+### Checkpoint notes, snapshots, trust review and owners (release 3)
+
+`CHECKPOINT.md` keeps the text between `<!-- session-notes:start -->` and
+`<!-- session-notes:end -->` byte for byte whenever the engine rewrites it, so session
+notes belong there; no checkpoint backups are written. While a project is open, each
+snapshot keeps the newest 10 and the first of each label and deletes the other
+`shared_state_snapshot_<label>_<timestamp>.yaml` files; nothing under `decisions/` is
+deleted, and `mas close` still removes the snapshots.
+
+`mas status` prints "Trust review due" for a T3 agent with more than 25 handoffs, or
+with more than 20% of them once the project has 10. A decision whose `related_to` holds
+`trust-review:<agent_id>` settles it. The check changes no tier and blocks nothing.
+
+`mas sync` prints a skip line for each project that another machine owns or that waits
+for an owner. `mas doctor` prints this machine's id and the owner counts, and
+`mas doctor <id>` prints that project's owner.
+
 ### Parent-side work and approvals (prop-003)
 
 Parent-side integration or release work runs on a self-dispatch: run
@@ -298,6 +339,16 @@ payload `approvals: [{unit, variant, decision, commit, date}]`. Each row lands i
 `decisions.approvals`; a row without its approving decision, or sent by any agent
 other than the master, is skipped with a warning. An implementation decision
 names `covers_handoff` (or a bypass decision), or `mas consistency` exits 1.
+An approvals row for a unit that is not on the task board is written with a warning.
+
+Before a unit is published, run `mas release-check`. It refuses a unit that is not on
+the board, is at a stage other than `approved` or `released`, was reviewed at another
+commit, or has an open finding. A decision can accept open findings only, and it must
+name each finding id. The check informs whoever orders the release and does not
+replace that decision. A sha may be short, from 7 characters. The review records its
+results on the unit with `uv run python -m mas.core.engine.task_board add-finding`,
+`close-finding` and `set-reviewed-commit` (MCP: `mas_add_finding`,
+`mas_close_finding`, `mas_set_reviewed_commit`).
 
 ### Surface parity and the loaded-version guard (prop-028)
 

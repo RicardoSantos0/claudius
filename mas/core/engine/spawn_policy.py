@@ -759,9 +759,10 @@ def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
 
-    if len(argv) < 1:
-        print("Usage: python core/spawn_policy.py <validate|history> [options]")
-        return 1
+    if len(argv) < 1 or argv[0] in ("-h", "--help"):
+        print("Usage: python mas/core/engine/spawn_policy.py <validate|history> [options]\n"
+              "Run a command with --help for its options.")
+        return 0 if argv else 1
 
     cmd = argv[0]
     rest = argv[1:]

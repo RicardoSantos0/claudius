@@ -16,7 +16,7 @@ It is generated automatically after:
 It can also be generated on demand:
 
 ```bash
-uv run python mas/core/checkpoint_writer.py --project-id {project_id}
+uv run python mas/core/engine/checkpoint_writer.py --project-id {project_id}
 ```
 
 ---
@@ -112,8 +112,18 @@ Present only when `spawning.spawned_agents` is non-empty.
 
 ### 10. How to Resume
 
-Always the last section. Must include `/resume-mas {project_id}` and the manual
-`mas status` / `mas pending` verification commands.
+Must include `/resume-mas {project_id}` and the manual `mas status` / `mas pending`
+verification commands.
+
+### 11. Session Notes
+
+Always the last section. The text between `<!-- session-notes:start -->` and
+`<!-- session-notes:end -->`, the markers included, belongs to the people and sessions
+working on the project. Regeneration keeps it byte for byte, line endings included, and
+writes an empty pair when the file has none. A start marker without an end marker loses no
+text: everything after the start marker is kept and an end marker is added, with a warning
+in the log. A file that cannot be read as UTF-8 is not overwritten and the write raises.
+There are no `CHECKPOINT_*.md` backups: this file is the only checkpoint.
 
 ---
 
@@ -121,7 +131,7 @@ Always the last section. Must include `/resume-mas {project_id}` and the manual
 
 - File is always at: `mas/projects/{project_id}/CHECKPOINT.md`
 - File is always UTF-8 encoded
-- File is always overwritten (never appended) — it reflects current state
+- File is regenerated on every write and reflects current state; only the session-notes block is carried over
 - Checkpoint write failure is non-fatal: it must never block a handoff or state write
 - The file is **not** tracked by git (covered by `mas/projects/` in `.gitignore`)
 
@@ -134,4 +144,4 @@ When `/resume-mas {project_id}` is invoked:
 1. Read `CHECKPOINT.md` for narrative context
 2. Verify with `uv run mas status {project_id}` — ground truth is always shared state
 3. If checkpoint and state disagree, **trust shared state** — the checkpoint may be stale
-4. Re-generate checkpoint after verification: `uv run python mas/core/checkpoint_writer.py --project-id {project_id}`
+4. Re-generate checkpoint after verification: `uv run python mas/core/engine/checkpoint_writer.py --project-id {project_id}`

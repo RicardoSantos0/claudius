@@ -7,6 +7,8 @@ Blocks actions that violate hard invariants; warns on soft ones.
 """
 from __future__ import annotations
 
+import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -427,6 +429,82 @@ def format_cadence_line(overdue: dict | None) -> list[str]:
             "and trainer pass."]
 
 
+TRUST_REVIEW_MIN_HANDOFFS = 25
+TRUST_REVIEW_MIN_SHARE = 0.20
+
+
+def _trust_review_rule() -> dict:
+    """The thresholds of `trust_tier_policy.trust_review`; the constants are the fallback."""
+    try:
+        path = _find_repo_root() / "mas" / "policies" / "trust_tier_policy.yaml"
+        with open(path, encoding="utf-8") as f:
+            return (yaml.safe_load(f) or {}).get("trust_tier_policy", {}).get("trust_review", {}) or {}
+    except Exception:
+        return {}
+
+
+def _registry_tiers() -> dict[str, str]:
+    from core.engine.capability_registry import CapabilityRegistry
+
+    return {a.get("agent_id"): str(a.get("trust_tier") or "")
+            for a in CapabilityRegistry().list_agents() if a.get("agent_id")}
+
+
+def _settled_trust_reviews(state: dict) -> set[str]:
+    settled: set[str] = set()
+    for decision in (state.get("decisions", {}) or {}).get("decision_log", []) or []:
+        if not isinstance(decision, dict):
+            continue
+        related = decision.get("related_to") or []
+        for item in [related] if isinstance(related, str) else related:
+            if isinstance(item, str) and item.startswith("trust-review:"):
+                settled.add(item.split(":", 1)[1])
+    return settled
+
+
+def trust_review_due(state: dict, tiers: dict[str, str] | None = None) -> list[dict]:
+    """prop-019: provisional (T3) agents that carry a large part of a project's handoffs.
+
+    An agent is due when it received more than 25 handoffs, or more than 20% of the
+    project's handoffs once the project has the evidence floor for handoffs of
+    `metrics_engine` (a share of three handoffs is no evidence). The tier comes from the
+    registry. A decision whose `related_to` holds `trust-review:<agent_id>` settles it.
+    It reports only: no tier changes and nothing is blocked (proj-YYYYMMDD-NNN d-010).
+    """
+    from core.engine.metrics_engine import EVIDENCE_FLOOR_HANDOFFS
+
+    rule = _trust_review_rule()
+    min_handoffs = int(rule.get("min_handoffs", TRUST_REVIEW_MIN_HANDOFFS))
+    min_share = float(rule.get("min_share", TRUST_REVIEW_MIN_SHARE))
+    history = (state.get("workflow", {}) or {}).get("handoff_history", []) or []
+    total = len(history)
+    counts: dict[str, int] = {}
+    for handoff in history:
+        agent = handoff.get("to_agent") or handoff.get("to")
+        if agent:
+            counts[agent] = counts.get(agent, 0) + 1
+    tiers = _registry_tiers() if tiers is None else tiers
+    settled = _settled_trust_reviews(state)
+    due = []
+    for agent, count in sorted(counts.items()):
+        if not str(tiers.get(agent, "")).startswith("T3") or agent in settled:
+            continue
+        share = count / total
+        if count > min_handoffs or (total >= EVIDENCE_FLOOR_HANDOFFS and share > min_share):
+            due.append({"agent_id": agent, "handoffs": count, "total": total,
+                        "share": round(share, 2)})
+    return due
+
+
+def format_trust_review_lines(due: list[dict]) -> list[str]:
+    return [
+        f"Trust review due: {d['agent_id']} (provisional) received {d['handoffs']} of "
+        f"{d['total']} handoffs ({round(d['share'] * 100)}%). Record a decision with "
+        f"related_to trust-review:{d['agent_id']} once the human has ruled."
+        for d in due
+    ]
+
+
 def select_expirable_handoffs(
     handoffs: list[dict],
     older_than_days: int,
@@ -480,6 +558,155 @@ def check_execution_entry(
     return GuardResult(passed=False, violations=[entry])
 
 
+# ---------------------------------------------------------------------------
+# prop-20261130-001-003 — no execution without an approved plan
+# ---------------------------------------------------------------------------
+
+PLAN_APPROVAL_KEYS = ("approval_status", "approval_decision", "approval_date")
+
+
+def find_plan_file(project_dir: Path) -> Path | None:
+    """The execution plan the gate reads: planning/ first, then the legacy execution/."""
+    for rel in (Path("planning"), Path("execution")):
+        candidate = project_dir / rel / "execution_plan.yaml"
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def decision_ids_in(shared_state: dict | None, project_dir: Path) -> set[str]:
+    """Every decision id of the project: the state, plus decisions/decision_log.yaml.
+
+    A migrated project keeps its log in state and renders the file from it; a project that
+    is not migrated has only the file and the state copy. Both are read, so either source
+    is enough.
+    """
+    from core.engine.consistency_check import _decision_ids, _load_yaml
+
+    ids = {str(i) for i in _decision_ids((shared_state or {}).get("decisions", {}))}
+    ids |= {str(i) for i in _decision_ids(_load_yaml(project_dir / "decisions" / "decision_log.yaml"))}
+    return ids
+
+
+def project_decision_ids(project_id: str, projects_root: Path | None = None) -> set[str]:
+    """`decision_ids_in` for a project named by id; a project with no state yields the file only."""
+    from core.engine.shared_state_manager import SharedStateManager
+
+    sm = SharedStateManager(project_id, projects_root=projects_root)
+    state = sm.load() if sm.exists() else None
+    return decision_ids_in(state, sm.project_dir)
+
+
+def check_plan_approval(
+    project_dir: Path, mode: str, shared_state: dict | None = None
+) -> GuardResult:
+    """Standard mode enters execution only on a plan that is approved by a recorded decision."""
+    if mode == "lite":
+        return GuardResult(passed=True)
+    invariant = "no-execution-without-approved-plan"
+
+    def refuse(detail: str) -> GuardResult:
+        return GuardResult(passed=False, violations=[
+            {"invariant": invariant, "detail": detail, "severity": "block"}])
+
+    plan_path = find_plan_file(project_dir)
+    if plan_path is None:
+        return refuse("no planning/execution_plan.yaml; write the plan, then approve it with "
+                      "`mas approve-plan <project> --decision d-NNN`")
+    try:
+        plan = yaml.safe_load(plan_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        return refuse(f"{plan_path.name} cannot be read: {exc}")
+    if not isinstance(plan, dict):
+        return refuse(f"{plan_path.name} is not a mapping")
+    status = str(plan.get("approval_status") or "").strip()
+    if status != "approved":
+        return refuse(f"the execution plan reads approval_status '{status or 'absent'}', not "
+                      "'approved'; the master approves it with "
+                      "`mas approve-plan <project> --decision d-NNN`")
+    decision = str(plan.get("approval_decision") or "").strip()
+    if not decision:
+        return refuse("the execution plan is approved but names no approval_decision")
+    if decision not in decision_ids_in(shared_state, project_dir):
+        return refuse(f"approval_decision {decision} is not in the decision log of this project")
+    return GuardResult(passed=True)
+
+
+def _top_level_lines(lines: list[str], key: str) -> list[int]:
+    return [i for i, line in enumerate(lines) if re.match(rf"{re.escape(key)}[ \t]*:", line)]
+
+
+_QUOTED = re.compile(r"""\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')""")
+
+
+def _replace_value(line: str, value: str) -> str:
+    """The line with its value replaced; the spacing, the comment after it and the line ending stay."""
+    cr = "\r" if line.endswith("\r") else ""
+    body = line[: len(line) - len(cr)]
+    colon = body.index(":") + 1
+    rest = body[colon:]
+    lead = rest[: len(rest) - len(rest.lstrip(" \t"))] or " "
+    quoted = _QUOTED.match(rest)
+    if quoted:
+        tail = rest[quoted.end():]
+    else:
+        hash_at = re.search(r"[ \t]+#", rest)
+        tail = rest[hash_at.start():] if hash_at else ""
+    return f"{body[:colon]}{lead}{value}{tail}{cr}"
+
+
+def approve_plan(
+    project_dir: Path, decision_id: str, known_decisions: set[str], today: str | None = None
+) -> Path:
+    """Write approval_status, approval_decision and approval_date into the plan file.
+
+    Every other byte stays, including comments and line endings. Refuses (ValueError, file
+    untouched) an unknown decision, a missing plan, a key that occurs twice at the top level,
+    and any edit that would change another key. An absent key is appended at the end.
+    """
+    if decision_id not in known_decisions:
+        raise ValueError(f"decision {decision_id} is not in the decision log of this project")
+    path = find_plan_file(project_dir)
+    if path is None:
+        raise ValueError("no execution_plan.yaml in planning/ or execution/")
+    raw = path.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+        bom = "\ufeff" if text.startswith("\ufeff") else ""
+        text = text[len(bom):]
+        before = yaml.safe_load(text)
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise ValueError(f"{path.name} cannot be read as YAML: {' '.join(str(exc).split())}") from exc
+    if not isinstance(before, dict):
+        raise ValueError(f"{path.name} is not a mapping")
+    eol = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split("\n")
+    values = {"approval_status": "approved", "approval_decision": decision_id,
+              "approval_date": today or datetime.now(timezone.utc).date().isoformat()}
+    appended: list[str] = []
+    for key, value in values.items():
+        found = _top_level_lines(lines, key)
+        if len(found) > 1:
+            raise ValueError(f"{key} occurs {len(found)} times in {path.name}; keep one and retry")
+        if found:
+            lines[found[0]] = _replace_value(lines[found[0]], value)
+        else:
+            appended.append(f"{key}: {value}")
+    out = "\n".join(lines)
+    if appended:
+        out += ("" if out.endswith("\n") or not out else eol) + eol.join(appended) + eol
+    after = yaml.safe_load(out)
+    expected = {**before, **{k: v for k, v in values.items()}}
+    if not isinstance(after, dict) or {k: str(v) for k, v in after.items()} != {
+        k: str(v) for k, v in expected.items()
+    }:
+        raise ValueError(f"{path.name} cannot be edited safely; approve it by hand")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes((bom + out).encode("utf-8"))
+    os.replace(tmp, path)
+    return path
+
+
 def check_phase_transition(
     *,
     phase: str,
@@ -487,15 +714,27 @@ def check_phase_transition(
     mode: str,
     project_dir: Path,
     task_board_data: dict | None = None,
+    shared_state: dict | None = None,
+    check_artifacts: bool = True,
 ) -> GuardResult:
-    """Apply the shared exit-artifact and execution-entry transition contract."""
-    artifact_result = LifecycleGuard().check_phase_artifacts(phase, project_dir)
-    violations = list(artifact_result.violations)
-    warnings = list(artifact_result.warnings)
+    """Apply the shared exit-artifact, plan-approval and execution-entry transition contract.
+
+    The autonomous loop writes a phase's documents after it advances, so it passes
+    check_artifacts=False; every other rule is the same for both paths.
+    """
+    if check_artifacts:
+        artifact_result = LifecycleGuard().check_phase_artifacts(phase, project_dir)
+        violations = list(artifact_result.violations)
+        warnings = list(artifact_result.warnings)
+    else:
+        violations, warnings = [], []
     if target_phase == "execution":
-        execution_result = check_execution_entry(task_board_data, mode=mode)
-        violations.extend(execution_result.violations)
-        warnings.extend(execution_result.warnings)
+        for result in (
+            check_plan_approval(project_dir, mode, shared_state),
+            check_execution_entry(task_board_data, mode=mode),
+        ):
+            violations.extend(result.violations)
+            warnings.extend(result.warnings)
     return GuardResult(
         passed=not violations,
         violations=violations,

@@ -853,6 +853,14 @@ class OrchestrationLoop:
         next_agent_raw = parsed.next_agent
         next_agent_id = normalize_agent_id(next_agent_raw) if next_agent_raw else None
 
+        # 0. Gate a phase advance before anything of the reply is written: a refusal leaves
+        # no decision or artifact behind, so the resumed run does not write them twice.
+        new_phase = None
+        if parsed.next_action == "advance_phase":
+            mode = state.get("workflow", {}).get("mode", "standard")
+            new_phase = _next_phase(phase, mode)
+            self._require_transition_allowed(phase, new_phase, mode, state, sm, parsed.decisions)
+
         # 1. Record decisions
         for dec in parsed.decisions:
             decision_id = dec.get("decision_id") or dec.get("id")
@@ -908,8 +916,7 @@ class OrchestrationLoop:
             raise _EscalationRequired(parsed.reasoning or "Agent requested escalation.")
 
         # 5. Phase advance
-        if parsed.next_action == "advance_phase":
-            new_phase = _next_phase(phase, state.get("workflow", {}).get("mode", "standard"))
+        if new_phase is not None:
             sm.snapshot(phase)                         # checkpoint before leaving phase
             sm.write("master_orchestrator", "core_identity", "current_phase", new_phase)
             sm.system_append("workflow", "completed_phases", phase)
@@ -956,6 +963,39 @@ class OrchestrationLoop:
                 self._consume_deployment_plan_entry(next_agent_id)
 
         return None
+
+    def _require_transition_allowed(self, phase: str, new_phase: str, mode: str,
+                                    state: dict, sm, reply_decisions: list | None = None) -> None:
+        """Apply the manual path's transition contract; stop the loop with the reasons on a refusal.
+
+        The phase documents are written after the advance, so the artifact rule is the one
+        part the autonomous path leaves out. A decision in the same reply counts toward the
+        plan approval, as it did when the reply's decisions were written first.
+        """
+        reply_ids = [d.get("decision_id") or d.get("id") for d in reply_decisions or []
+                     if isinstance(d, dict)]
+        if reply_ids:
+            log = list((state.get("decisions") or {}).get("decision_log") or [])
+            log += [{"decision_id": i} for i in reply_ids if i]
+            state = {**state, "decisions": {**(state.get("decisions") or {}), "decision_log": log}}
+        from core.engine.lifecycle_guard import check_phase_transition
+
+        board = None
+        if new_phase == "execution":
+            from core.engine.task_board import TaskBoard
+
+            board = {"tasks": TaskBoard(self.config.project_id,
+                                        projects_root=getattr(sm, "projects_root", None)).list_tasks()}
+        gate = check_phase_transition(
+            phase=phase, target_phase=new_phase, mode=mode, project_dir=sm.project_dir,
+            task_board_data=board, shared_state=state, check_artifacts=False,
+        )
+        if gate.blocked:
+            reasons = "; ".join(
+                f"{v.get('invariant', 'phase-transition')}: {v.get('detail') or v.get('missing') or ''}"
+                for v in gate.violations)
+            raise _EscalationRequired(
+                f"Phase transition {phase} -> {new_phase} refused: {reasons}")
 
     def _accept_pending_handoff(self, state: dict, agent_id: str,
                                 parsed: "ParsedResponse") -> None:

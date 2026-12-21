@@ -71,6 +71,34 @@ def authority_status(projects_root: Path) -> dict:
     return out
 
 
+def owner_summary(projects_root: Path) -> dict:
+    """This machine's id and how many projects it owns, others own, wait for an owner, or have none."""
+    from core.engine.project_handover import PENDING, machine_id
+
+    me = machine_id()
+    out = {"machine": me, "mine": 0, "others": 0, "waiting": 0, "unowned": 0}
+    folders, _ = discover(projects_root)
+    for folder in folders:
+        row = migrated_row(folder.name)
+        if row is not None:
+            state = row["state"] or {}
+        else:
+            try:
+                state = yaml.safe_load((folder / "shared_state.yaml").read_text(encoding="utf-8")) or {}
+            except (OSError, yaml.YAMLError):
+                continue
+        owner = str((state.get("core_identity") or {}).get("owner_machine") or "").strip()
+        if not owner:
+            out["unowned"] += 1
+        elif owner.startswith(PENDING):
+            out["waiting"] += 1
+        elif owner.casefold() == me.casefold():
+            out["mine"] += 1
+        else:
+            out["others"] += 1
+    return out
+
+
 def _decision_file_entries(path: Path) -> list:
     """Entries of decisions/decision_log.yaml: a flat list, or a legacy dict shape."""
     if not path.exists():
@@ -118,10 +146,13 @@ def _backup(backup_dir: Path | None, db_path: Path | None) -> str | None:
 def _import_one(folder: Path, projects_root: Path) -> dict:
     from core.db import get_shared_state_row
     from core.engine.event_recorder import EventRecorder
+    from core.engine.project_handover import assert_owner
     from core.engine.shared_state_manager import SharedStateManager
 
     pid = folder.name
     sm = SharedStateManager(pid, projects_root=projects_root)
+    # Before the merge: the merge rewrites shared_state.yaml, and a refusal must leave it alone.
+    assert_owner(pid, sm.load())
     merged = _merge_file_decisions(sm)
     version = sm.adopt_sql_authority()
     row = get_shared_state_row(pid)

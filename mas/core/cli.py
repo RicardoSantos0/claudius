@@ -230,6 +230,8 @@ def _assemble_prompt(
     agent_id: str,
     state: dict,
     include_metadata: bool = False,
+    extra_context: dict | None = None,
+    dispatch_id: str | None = None,
 ) -> str | tuple[str, dict]:
     agents_dir = ROOT.parent / "agents"
     from core.engine.prompt_assembler import PromptAssembler
@@ -237,7 +239,8 @@ def _assemble_prompt(
     canonical_agent_id = normalize_agent_id(agent_id) or agent_id
     assembler = PromptAssembler(agents_dir=agents_dir)
     try:
-        prompt = assembler.assemble(canonical_agent_id, state)
+        prompt = (assembler.assemble(canonical_agent_id, state, extra_context)
+                  if extra_context else assembler.assemble(canonical_agent_id, state))
     except FileNotFoundError:
         click.echo(f"[error] Agent template not found for '{canonical_agent_id}' in {agents_dir}", err=True)
         sys.exit(1)
@@ -250,7 +253,8 @@ def _assemble_prompt(
         record_prompt_estimate(
             project_id, canonical_agent_id,
             estimated_prompt_tokens=prompt_tokens,
-            metadata=prompt_metadata,
+            metadata=({**prompt_metadata, "dispatch_id": dispatch_id}
+                      if dispatch_id else prompt_metadata),
             note=f"prompt preview assembled for {canonical_agent_id}",
         )
     except Exception as exc:  # never block prompt assembly on telemetry
@@ -325,7 +329,7 @@ class _MasGroup(click.Group):
 
 
 @click.group(cls=_MasGroup)
-@click.version_option("0.3.0", prog_name="mas")
+@click.version_option("0.4.0", prog_name="mas")
 def main():
     """Governed Multi-Agent Delivery System."""
 
@@ -761,6 +765,22 @@ def _doctor_next_action(checks: list[tuple[str, str, str]], project_id: str, sta
     return "Project looks healthy. Continue with the current phase."
 
 
+def _doctor_project_owner(project_id: str) -> tuple[str, str, str]:
+    """(status, name, detail) naming the machine that owns a project, for `mas doctor <id>`."""
+    from core.engine.project_handover import PENDING, delivered_state, machine_id
+    from core.engine.shared_state_manager import SharedStateManager
+    from core.engine.state_reconciler import describe_owner
+
+    sm = SharedStateManager(project_id)
+    owner = str((delivered_state(sm, sm.load()).get("core_identity") or {}).get("owner_machine") or "")
+    me = machine_id()
+    if not owner:
+        return "ok", "project_owner", f"no owner recorded; every machine may write (this machine is '{me}')"
+    if owner.startswith(PENDING) or owner.casefold() != me.casefold():
+        return "warn", "project_owner", describe_owner(project_id, owner)
+    return "ok", "project_owner", f"'{owner}' (this machine)"
+
+
 @main.command()
 @click.argument("project_id", required=False, default=None)
 def doctor(project_id: str | None):
@@ -902,7 +922,7 @@ def doctor(project_id: str | None):
 
     # SQL authority (prop-030): hand edits of rendered files and unmigrated projects.
     try:
-        from core.engine.state_import import authority_status
+        from core.engine.state_import import authority_status, owner_summary
         auth = authority_status(Path(projects_dir))
         if auth["drifted"]:
             add("warn", "state_render_hash",
@@ -918,6 +938,11 @@ def doctor(project_id: str | None):
                 f"`mas state import --from-yaml --all` migrates them: {auth['unmigrated']}")
         else:
             add("ok", "state_unmigrated", "every project with state is migrated")
+        owners = owner_summary(Path(projects_dir))
+        add("ok", "machine_ownership",
+            f"this machine is '{owners['machine']}': it owns {owners['mine']} project(s), "
+            f"other machine(s) own {owners['others']}, {owners['waiting']} wait for an owner, "
+            f"{owners['unowned']} have no owner")
     except Exception as exc:
         add("warn", "state_authority", f"authority check failed: {exc}")
 
@@ -1008,6 +1033,10 @@ def doctor(project_id: str | None):
     health_checks: list[tuple[str, str, str]] = []
     if project_id:
         health_checks = _doctor_project_health(project_id)
+        try:
+            health_checks.append(_doctor_project_owner(project_id))
+        except Exception as exc:
+            health_checks.append(("warn", "project_owner", f"owner check failed: {exc}"))
         # Extract state for next-action recommendation
         from core.utils.config import resolve_project_dir
         state_path2 = resolve_project_dir(project_id, projects_root=_get_projects_dir()) / "shared_state.yaml"
@@ -1281,6 +1310,10 @@ def status(project_id: str):
 
     for line in format_cadence_line(cadence_overdue(state)):
         click.echo(line)
+    from core.engine.lifecycle_guard import format_trust_review_lines, trust_review_due
+
+    for line in format_trust_review_lines(trust_review_due(state)):
+        click.echo(line)
     from core.engine.task_board import format_unit_table, load_units
 
     unit_lines = format_unit_table(
@@ -1370,21 +1403,86 @@ def consistency(project_id: str, repair_preview: bool, as_json: bool):
               help="A decision or proposal this one follows from. Repeat for several.")
 @click.option("--id", "decision_id", default=None,
               help="Decision id; default is the next numeric id over both stores.")
+@click.option("--source", required=True,
+              type=click.Choice(["instructor", "master_orchestrator",
+                                 "user_authorized_bypass", "measurement"]),
+              help="Who ruled.")
+@click.option("--unit", default=None, help="The unit this decision rules on.")
+@click.option("--supersedes-acceptance", "supersedes", multiple=True,
+              help="<criterion-id>[:<remainder still owed>]. Repeat for several.")
+@click.option("--criteria-unchanged", is_flag=True,
+              help="State that the criteria a related task cites stay as they are.")
 def decide(project_id: str, value: str, rationale: str, alternatives: tuple,
-           related: tuple, decision_id: str | None):
+           related: tuple, decision_id: str | None, source: str, unit: str | None,
+           supersedes: tuple, criteria_unchanged: bool):
     """Record a decision in shared state and decisions/decision_log.yaml together."""
     _require_project(project_id)
     from core.engine.shared_state_manager import SharedStateManager
 
     entry, result = SharedStateManager(project_id).record_decision(
-        value, rationale, list(alternatives), list(related), decision_id=decision_id
+        value, rationale, list(alternatives), list(related), decision_id=decision_id,
+        source=source, unit=unit, supersedes_acceptance=list(supersedes),
+        criteria_unchanged=criteria_unchanged, require_source=True,
     )
     if not result:
-        click.echo(f"[error] decision not recorded: {result.reason}", err=True)
+        click.echo(f"[error] decision not recorded: {result.reason}"
+                   + (f". {result.guidance}" if result.guidance else ""), err=True)
         sys.exit(1)
     click.echo(f"[ok] decision {entry['decision_id']} recorded in both stores")
     if result.guidance:
         click.echo(f"[warn] {result.guidance}", err=True)
+
+
+# ---------------------------------------------------------------------------
+# mas approve-plan / mas release-check (release 3: plan approval gate, release check)
+# ---------------------------------------------------------------------------
+
+@main.command("approve-plan")
+@click.argument("project_id")
+@click.option("--decision", "decision_id", required=True,
+              help="The decision that approves the plan; it must be in the decision log.")
+def approve_plan_cmd(project_id: str, decision_id: str):
+    """Mark the execution plan approved, citing the approving decision.
+
+    Writes approval_status, approval_decision and today's date into the plan file and keeps
+    every other byte. Standard mode enters execution only on a plan approved this way.
+    """
+    _require_project(project_id)
+    from core.engine.lifecycle_guard import approve_plan, decision_ids_in
+    from core.engine.shared_state_manager import SharedStateManager
+
+    sm = SharedStateManager(project_id)
+    try:
+        path = approve_plan(sm.project_dir, decision_id, decision_ids_in(sm.load(), sm.project_dir))
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"[ok] {path} approved by {decision_id}")
+
+
+@main.command("release-check")
+@click.argument("project_id")
+@click.option("--unit", "unit_id", required=True, help="The delivery unit to release.")
+@click.option("--commit", required=True, help="The commit to release, in full or short form.")
+@click.option("--decision", "decision_id", default=None,
+              help="A decision that names every open finding it accepts.")
+def release_check_cmd(project_id: str, unit_id: str, commit: str, decision_id: str | None):
+    """Read-only: say whether a unit may be released, with every reason it may not.
+
+    Exits 1 when the unit is not on the board, is not approved or released, has an open
+    finding no decision accepts, or was reviewed at another commit. It informs the
+    release decision and does not replace it.
+    """
+    _require_project(project_id)
+    from core.engine.shared_state_manager import SharedStateManager
+    from core.engine.task_board import release_check
+
+    reasons = release_check(project_id, unit_id, commit, decision_id,
+                            projects_root=SharedStateManager(project_id).projects_root)
+    for reason in reasons:
+        click.echo(f"[refused] {reason}")
+    if reasons:
+        sys.exit(1)
+    click.echo(f"[ok] unit {unit_id} may be released at {commit}")
 
 
 # ---------------------------------------------------------------------------
@@ -2539,8 +2637,8 @@ def sync(project_id: str | None, dry_run: bool):
              mas sync proj-2026... # repair one project
     """
     from core.engine.state_reconciler import (
-        active_db_path, foreign_owner, reconcile_all, reconcile_project, render_drift,
-        repair_render,
+        active_db_path, describe_owner, foreign_owner, reconcile_all, reconcile_project,
+        render_drift, repair_render,
     )
     from core.engine.project_handover import delivered_state
     from core.engine.shared_state_manager import SharedStateManager
@@ -2562,7 +2660,7 @@ def sync(project_id: str | None, dry_run: bool):
         state = sm.load()
         owner = foreign_owner(delivered_state(sm, state))
         if owner:
-            click.echo(f"[skip] {project_id}: owned by machine '{owner}'; run `mas sync` there.")
+            click.echo(f"[skip] {describe_owner(project_id, owner)}")
             return
         res = reconcile_project(project_id, state, db_path=active_db_path(),
                                  dry_run=dry_run)
@@ -2585,6 +2683,8 @@ def sync(project_id: str | None, dry_run: bool):
                f"{summary['projects_updated']}/{summary['projects_scanned']} project(s)")
     for d in summary["details"]:
         click.echo(f"  {d['project_id']:<48} +{d['added']} {d.get('kinds', [])}")
+    for skipped in summary["skipped"]:
+        click.echo(f"[skip] {describe_owner(skipped['project_id'], skipped['owner'])}")
     from core.engine.state_import import authority_status
     for pid in authority_status(projects_dir)["drifted"]:
         click.echo(f"  {pid:<48} {repair_drift(pid)}")
@@ -3457,6 +3557,20 @@ def run(
     help="Pending handoff this dispatch serves (default: the oldest pending one "
          "addressed to the agent). Ingesting against the dispatch completes it.",
 )
+@click.option(
+    "--unit",
+    "unit_id",
+    default=None,
+    help="Delivery unit this dispatch works on: adds every recorded decision that names "
+         "the unit or one of its aliases.",
+)
+@click.option(
+    "--mentions",
+    "mentions",
+    multiple=True,
+    help="Another id whose decisions the unit block should list (a test row, an "
+         "exemption); repeat as needed. Needs --unit.",
+)
 def prompt(
     project_id: str,
     agent_id: str | None,
@@ -3472,6 +3586,8 @@ def prompt(
     available_models: tuple[str, ...],
     excluded_models: tuple[str, ...],
     handoff_id: str | None,
+    unit_id: str | None,
+    mentions: tuple[str, ...],
 ):
     """Assemble and print the next agent's prompt for manual/provider-neutral mode.
 
@@ -3500,11 +3616,15 @@ def prompt(
         from core.engine.agent_ids import normalize_agent_id
         agent_id = normalize_agent_id(agent_id) or agent_id
 
-    assembled_result = _assemble_prompt(project_id, agent_id, state, True)
-    if isinstance(assembled_result, tuple):
-        assembled, prompt_metadata = assembled_result
-    else:  # Backward-compatible for integrations monkeypatching the helper.
-        assembled, prompt_metadata = assembled_result, {}
+    from core.engine import prompt_assembler
+    if mentions and not unit_id:
+        raise click.UsageError("--mentions needs --unit")
+    for warning in prompt_assembler.unit_warnings(state, agent_id, unit_id):
+        click.echo(f"[warn] {warning}", err=True)
+    unit_context = None
+    if unit_id:
+        unit_context = {prompt_assembler.UNIT_RULINGS_KEY:
+                        prompt_assembler.unit_rulings_section(state, unit_id, mentions)}
     from core.engine.execution_profile_router import (
         ExecutionProfileRouter,
         build_manual_envelope,
@@ -3534,11 +3654,19 @@ def prompt(
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
+    served_handoff_id = _serving_handoff(project_id, agent_id, handoff_id)
+    assembled_result = _assemble_prompt(
+        project_id, agent_id, state, True, unit_context, selection.dispatch_id
+    )
+    if isinstance(assembled_result, tuple):
+        assembled, prompt_metadata = assembled_result
+    else:  # Backward-compatible for integrations monkeypatching the helper.
+        assembled, prompt_metadata = assembled_result, {}
     router.record_route_selection(
         project_id,
         selection,
         prompt_metadata=prompt_metadata,
-        served_handoff_id=_serving_handoff(project_id, agent_id, handoff_id),
+        served_handoff_id=served_handoff_id,
     )
     if as_json:
         envelope = build_manual_envelope(
@@ -3765,8 +3893,17 @@ def ingest(
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
+    try:
+        served_handoff_id = _serving_handoff(project_id, nxt)
+    except click.ClickException as exc:
+        # The ingest is already committed: warn, and leave the next dispatch to `mas prompt`.
+        click.echo(f"[warn] next prompt not served: {exc.message}")
+        return
+    from core.engine import prompt_assembler
+    for warning in prompt_assembler.unit_warnings(state, nxt, None):
+        click.echo(f"[warn] {warning}", err=True)
     assembled_result = _assemble_prompt(
-        project_id, nxt, state, True
+        project_id, nxt, state, True, None, selection.dispatch_id
     )
     if isinstance(assembled_result, tuple):
         assembled_next, prompt_metadata = assembled_result
@@ -3776,7 +3913,7 @@ def ingest(
         project_id,
         selection,
         prompt_metadata=prompt_metadata,
-        served_handoff_id=_serving_handoff(project_id, nxt),
+        served_handoff_id=served_handoff_id,
     )
     _emit_prompt(
         project_id,

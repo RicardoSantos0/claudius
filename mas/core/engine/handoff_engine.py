@@ -30,7 +30,7 @@ from typing import Optional
 import yaml
 
 from core.paths import mas_root
-from .shared_state_manager import SharedStateManager
+from core.engine.shared_state_manager import SharedStateManager
 from core.engine.audit_logger import get_logger
 from core.engine.checkpoint_writer import CheckpointWriter
 from core.utils.wire_protocol import (
@@ -409,15 +409,19 @@ class HandoffEngine:
 
     def _update_handoff_in_state(self, sm: SharedStateManager,
                                   handoff_id: str, updates: dict,
-                                  extra: Optional[dict] = None) -> bool:
+                                  extra: Optional[dict] = None,
+                                  pending_only: bool = False) -> bool:
         """Find the handoff in history and update its acceptance record.
-        Handles both expanded (handoff_id) and compact (id) keys."""
+        Handles both expanded (handoff_id) and compact (id) keys. With
+        `pending_only`, a record that shares the id but is not pending is skipped."""
         state = sm.load()
         history = state.get("workflow", {}).get("handoff_history", [])
         found = False
         for h in history:
             hid = h.get("handoff_id") or h.get("id")
-            if hid == handoff_id:
+            if hid == handoff_id and not (
+                pending_only and self._status_of(h) != "pending"
+            ):
                 # Handle both compact and expanded acceptance format
                 if "acceptance" in h:
                     h["acceptance"].update(updates)
@@ -555,6 +559,10 @@ class HandoffEngine:
 
     # --- COMPLETE / EXPIRE (prop-002) ---
 
+    @staticmethod
+    def _status_of(h: dict) -> Optional[str]:
+        return h["acceptance"].get("status") if "acceptance" in h else h.get("acc")
+
     def _is_pending(self, sm: SharedStateManager, handoff_id: str) -> bool:
         handoff = self.get(sm, handoff_id)
         status = ((handoff or {}).get("acceptance") or {}).get("status")
@@ -571,6 +579,7 @@ class HandoffEngine:
             {"status": "completed",
              "completed_at": datetime.now(timezone.utc).isoformat()},
             extra={"completed_by_handoff": completed_by},
+            pending_only=True,
         )
         if ok:
             try:
@@ -593,14 +602,15 @@ class HandoffEngine:
             sm, handoff_id, {"status": "expired"},
             extra={"expired_at": datetime.now(timezone.utc).isoformat(),
                    "expiry_reason": reason},
+            pending_only=True,
         )
 
     def serving_handoff(self, sm: SharedStateManager, agent_id: str,
                         explicit: Optional[str] = None) -> Optional[str]:
         """The pending handoff a dispatch to `agent_id` serves.
 
-        The oldest pending handoff addressed to the agent, or `explicit` when
-        given. An explicit id that is unknown, not pending or addressed to
+        The one pending handoff addressed to the agent, or `explicit` when
+        given. Several pending and no `explicit` raise ValueError naming them. An explicit id that is unknown, not pending or addressed to
         another agent raises ValueError: pairing the wrong handoff would close
         live work.
         """
@@ -617,6 +627,12 @@ class HandoffEngine:
                 )
             return explicit
         pending = self.get_pending(sm, to_agent=agent_id)
+        if len(pending) > 1:
+            ids = ", ".join(h["handoff_id"] for h in pending)
+            raise ValueError(
+                f"{len(pending)} handoffs are pending for {agent_id} ({ids}): "
+                "pass --handoff-id to name the one this dispatch serves"
+            )
         return pending[0]["handoff_id"] if pending else None
 
     # --- QUERY ---
@@ -624,11 +640,13 @@ class HandoffEngine:
     def get(self, sm: SharedStateManager, handoff_id: str) -> Optional[dict]:
         """Get a specific handoff by ID. Returns expanded format."""
         state = sm.load()
+        found = None
         for h in state.get("workflow", {}).get("handoff_history", []):
-            hid = h.get("handoff_id") or h.get("id")
-            if hid == handoff_id:
-                return self.expand(h)
-        return None
+            if (h.get("handoff_id") or h.get("id")) == handoff_id:
+                if self._status_of(h) == "pending":
+                    return self.expand(h)  # ids can collide: the live one wins
+                found = found or h
+        return self.expand(found) if found else None
 
     def get_pending(self, sm: SharedStateManager,
                     to_agent: Optional[str] = None) -> list[dict]:

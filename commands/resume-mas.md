@@ -13,6 +13,7 @@ If `project-id` is omitted, you will be prompted to list active projects.
 
 ## What this command does
 
+0. Checks that no other session is driving the project, and stops to ask if one is
 1. Locates the latest `CHECKPOINT.md` for the project
 2. Reads the checkpoint to reconstruct full project context
 3. Reads current shared state to verify nothing has changed since the checkpoint
@@ -23,6 +24,21 @@ If `project-id` is omitted, you will be prompted to list active projects.
 $ARGUMENTS
 
 You are resuming a MAS project after a session break.
+
+**Step 0 — Check for a live concurrent driver**
+
+Another session may be driving this project right now, and two sessions that both write to it can undo each other. Before anything else, look at three things for the project:
+
+```bash
+uv run mas events $PROJECT_ID --limit 20
+uv run mas dispatches $PROJECT_ID
+```
+
+- Recent events: any event from the last few minutes that this session did not cause.
+- Dispatches without a receipt: a dispatch sent a short while ago that has no receipt yet is work in flight.
+- Uncommitted changes you did not make, in the repository the project edits (`git status`).
+
+If any of them shows a driver, stop and ask the user whether to continue, wait or take over. Do not resume on a guess. When all three are quiet, go on to Step 1.
 
 **Step 1 — Locate the project**
 
@@ -40,7 +56,7 @@ Then ask the user which project to resume.
 cat mas/projects/$PROJECT_ID/CHECKPOINT.md
 ```
 
-Read this file carefully. It tells you:
+Read this file carefully, starting with the text between the `session-notes` markers at its end: it is written by people and survives every regeneration. The file tells you:
 - The current phase
 - The last accepted handoff
 - Any pending handoffs

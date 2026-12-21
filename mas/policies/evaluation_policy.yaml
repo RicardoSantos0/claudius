@@ -154,7 +154,7 @@ evaluation_policy:
   claude_code_mode_metrics:
     detection: "communication.total_tokens_used == 0 AND workflow.wire_total_count > 0"
     not_applicable:
-      - handoff_quality  # No rejection cycle in manual mode — always scores 0; not a quality signal
+      - handoff_quality  # No rejection cycle in manual mode: excluded from the weighted score, not scored 0; not a quality signal
     still_scored:
       - task_completion_rate     # Valid regardless of mode
       - boundary_adherence       # Valid regardless of mode

@@ -33,14 +33,18 @@ import json
 import logging
 import argparse
 import copy
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-import yaml
+if __package__ in (None, ""):  # run as a file path: make `core` importable
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from core.paths import mas_root
-from core.utils.token_counter import TokenCounter
+import yaml  # noqa: E402
+
+from core.paths import mas_root  # noqa: E402
+from core.utils.token_counter import TokenCounter  # noqa: E402
 
 _token_counter = TokenCounter()
 
@@ -225,6 +229,8 @@ class EvaluationReport:
     # the core score or governance — surfaces token/payload/context efficiency).
     communication_efficiency: dict = field(default_factory=dict)
     metric_version: int = METRIC_VERSION
+    # One entry per evaluation_policy.yaml score_caps item: applied or not, with its inputs.
+    score_caps: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -249,6 +255,7 @@ class EvaluationReport:
             "systemic_findings": self.systemic_findings,
             "recommendations": self.recommendations,
             "communication_efficiency": self.communication_efficiency,
+            "score_caps": self.score_caps,
         }
 
 
@@ -307,6 +314,20 @@ def receiptless_ingests(shared_state: dict) -> list[dict]:
     return found
 
 
+# The title manual_loop gave a delegation record before records carried payload.record_kind.
+_DELEGATION_RECORD = re.compile(r"\s*Delegated to \S+ \(requested by .+ during .+\)\s*", re.S)
+
+
+def _is_delegation_record(handoff: dict) -> bool:
+    """A delegation record names itself in payload.record_kind; the old title also counts.
+
+    The text alone is not enough: a work item may begin with "Delegated to".
+    """
+    payload = handoff.get("payload")
+    if isinstance(payload, dict) and payload.get("record_kind") == "delegation":
+        return True
+    return bool(_DELEGATION_RECORD.match(str(handoff.get("task_description") or "")))
+
 CRITERION_STATUSES = ("met", "partial", "unmet", "superseded")
 
 
@@ -334,6 +355,46 @@ def _superseding_ids(entries: list) -> list[str]:
            if isinstance(e, dict) and e.get("superseded_by")
            and criterion_status(e) in ("superseded", "partial")]
     return list(dict.fromkeys(ids))
+
+
+def evaluate_score_caps(project_metrics: list, handoff_history: list) -> list[dict]:
+    """Evaluate every policy `score_caps` entry; return one record per entry.
+
+    Each record has id, applied, evaluated, ceiling, finding, reason and inputs. A cap
+    that cannot be evaluated says why and is never applied (no cap on a guess).
+    TP-007 reads the per-phase score of phase_efficiency for a handoff phase whose name
+    is one of the entry's `phase_names`; the lifecycles have no such phase of their own
+    (lite: intake, execution, closed), so most projects record "not evaluated".
+    """
+    records = []
+    for cap in _load_eval_policy().get("score_caps", []) or []:
+        rec = {"id": cap.get("id"), "applied": False, "evaluated": False,
+               "ceiling": cap.get("overall_score_ceiling"), "finding": cap.get("finding"),
+               "reason": "", "inputs": {}}
+        if cap.get("id") != "TP-007-verification-efficiency":
+            rec["reason"] = "not evaluated: no evaluator for this cap id"
+            records.append(rec)
+            continue
+        names = [str(n).lower() for n in cap.get("phase_names") or ("verification", "test")]
+        threshold = float(cap.get("phase_efficiency_below", 75))
+        phases = {str(h.get("phase", "")).lower() for h in handoff_history}
+        found = sorted(p for p in phases if p in names)
+        pe = next((m for m in project_metrics if m.metric == "phase_efficiency"), None)
+        scores = (pe.breakdown.get("phase_scores") if pe else None) or {}
+        scores = {p: v for p, v in scores.items() if str(p).lower() in names}
+        rec["inputs"] = {"phase_names": names, "threshold": threshold,
+                         "handoff_phases_found": found, "phase_scores": scores}
+        if not scores:
+            rec["reason"] = ("not evaluated: no handoff phase is named "
+                             f"{' or '.join(names)}; no phase is guessed to be the verification phase")
+        else:
+            rec["evaluated"] = True
+            low = {p: v for p, v in scores.items() if v < threshold}
+            rec["applied"] = bool(low)
+            rec["reason"] = (f"phase_efficiency {low} below {threshold:g}" if low
+                             else f"phase_efficiency {scores} not below {threshold:g}")
+        records.append(rec)
+    return records
 
 
 class MetricsEngine:
@@ -484,7 +545,8 @@ class MetricsEngine:
             mode = (shared_state.get("workflow", {}) or {}).get("mode", "standard")
         if mode == "lite":
             required = [
-                ("intake/brief.md", "Project brief"),
+                # artifact_contracts.yaml requires original_brief.md; older lite projects wrote brief.md
+                (("intake/original_brief.md", "intake/brief.md"), "Project brief"),
             ]
         else:
             required = [
@@ -496,11 +558,16 @@ class MetricsEngine:
                 (("planning/execution_plan.yaml", "execution/execution_plan.yaml"), "Execution plan"),
             ]
         # ip-005: credit post-planning artifacts (+5 pts each, capped at 20 total)
+        # The evaluation run writes evaluation_report.yaml and project_evaluation.yaml
+        # (save_report), so they are not credited: a second run on an unchanged project
+        # must give the first run's score. PROJECT_SUMMARY.md is written at close, so a
+        # project scored before its close may lack it. The scribe writes the phase summary
+        # at the project root; execution/ is accepted too.
         recommended = [
-            ("evaluation/evaluation_report.yaml", "Evaluation report"),
-            ("execution/execution_phase_summary.yaml", "Execution phase summary"),
-            ("evaluation/project_evaluation.yaml", "Project evaluation"),
-            ("project_summary.yaml", "Project summary"),
+            ("review/quality_review.md", "Quality review"),
+            (("PROJECT_SUMMARY.md", "project_summary.yaml"), "Project summary"),
+            (("execution_phase_summary.yaml", "execution/execution_phase_summary.yaml"),
+             "Execution phase summary"),
             ("lessons_learned.yaml", "Lessons learned"),
         ]
 
@@ -527,7 +594,8 @@ class MetricsEngine:
                 evidence_parts.append(f"- {label} (required)")
 
         for rel_path, label in recommended:
-            exists = (project_dir / rel_path).exists()
+            candidates = (rel_path,) if isinstance(rel_path, str) else tuple(rel_path)
+            exists = any((project_dir / p).exists() for p in candidates)
             if exists:
                 recommended_present += 1
                 evidence_parts.append(f"+ {label} (recommended)")
@@ -559,8 +627,10 @@ class MetricsEngine:
         beyond that budget — repeated/rework handoffs for the same task — count
         as 'extra' at -5 pts each. Min: 0.
 
-        This avoids penalizing legitimate per-task delegation volume in manual
-        mode (imp-001), while still flagging churn/rework in any mode.
+        A delegation record (payload.record_kind "delegation"; before that, the title
+        "Delegated to X (requested by Y during Z)") is the launch of a task, not
+        rework of one: it is left out of the count. The
+        findings state the rework with and without those records.
         """
         if not handoff_history:
             return MetricResult(
@@ -570,32 +640,47 @@ class MetricsEngine:
                 findings="No handoffs to assess.",
             )
 
-        phases: dict[str, list] = {}
-        for h in handoff_history:
-            phases.setdefault(h.get("phase", "unknown"), []).append(h)
+        def rework(records: list) -> tuple[int, dict, list]:
+            phases: dict[str, list] = {}
+            for h in records:
+                phases.setdefault(h.get("phase", "unknown"), []).append(h)
+            extra_by_phase, notes = {}, []
+            for phase, handoffs in phases.items():
+                distinct = len({
+                    (h.get("task_description") or "").strip().lower() for h in handoffs
+                })
+                extra = max(0, len(handoffs) - max(2, distinct))
+                extra_by_phase[phase] = extra
+                if extra > 0:
+                    notes.append(
+                        f"{phase}: {len(handoffs)} handoffs, {distinct} distinct "
+                        f"task(s) (+{extra} rework)"
+                    )
+            return sum(extra_by_phase.values()), extra_by_phase, notes
 
-        total_extra = 0
-        findings_parts = []
-        for phase, handoffs in phases.items():
-            distinct = len({
-                (h.get("task_description") or "").strip().lower() for h in handoffs
-            })
-            budget = max(2, distinct)
-            extra = max(0, len(handoffs) - budget)
-            total_extra += extra
-            if extra > 0:
-                findings_parts.append(
-                    f"{phase}: {len(handoffs)} handoffs, {distinct} distinct "
-                    f"task(s) (+{extra} rework)"
-                )
+        kept = [h for h in handoff_history if not _is_delegation_record(h)]
+        delegations = len(handoff_history) - len(kept)
+        total_extra, extra_by_phase, findings_parts = rework(kept)
+        with_delegations = rework(handoff_history)[0] if delegations else total_extra
 
         score = max(0.0, 100.0 - total_extra * 5.0)
+        findings = "; ".join(findings_parts) if findings_parts else "All phases efficient."
+        if delegations:
+            findings += (f" Rework handoffs: {total_extra} without the {delegations} "
+                         f"delegation record(s), {with_delegations} with them.")
 
         return MetricResult(
             metric="phase_efficiency",
             score=round(score, 1),
-            evidence=f"phases={len(phases)}, rework_handoffs={total_extra}",
-            findings="; ".join(findings_parts) if findings_parts else "All phases efficient.",
+            evidence=f"phases={len(extra_by_phase)}, rework_handoffs={total_extra}",
+            findings=findings,
+            breakdown={
+                "rework_without_delegations": total_extra,
+                "rework_with_delegations": with_delegations,
+                "delegation_records": delegations,
+                "phase_scores": {p: max(0.0, 100.0 - e * 5.0)
+                                 for p, e in extra_by_phase.items()},
+            },
         )
 
     def score_decision_quality(
@@ -706,7 +791,9 @@ class MetricsEngine:
         all_tasks: list,
     ) -> MetricResult:
         """For a given agent: completed / assigned * 100."""
-        assigned = [t for t in all_tasks if t.get("assigned_to") == agent_id]
+        # A task with no assigned_to belongs to its proposed_agent.
+        assigned = [t for t in all_tasks
+                    if (t.get("assigned_to") or t.get("proposed_agent")) == agent_id]
         if not assigned:
             # prop-013-004: a vacuous 100 here inflated exemplary flags for every
             # agent on boards that track work via handoffs (assigned_to: null).
@@ -1360,16 +1447,17 @@ class MetricsEngine:
         agent_id: str,
         shared_state: dict,
         task_board_data: dict,
-        apply_floor: bool = False,
+        apply_floor: bool = True,
         project_dir: Path | None = None,
     ) -> "AgentEvaluation":
         """Compute all agent-level metrics for one agent.
 
         prop-007: handoff_quality is not applicable in manual mode (the default; a
-        state whose `_meta.execution_mode` is "autonomous" keeps it). With
-        `apply_floor`, an agent below EVIDENCE_FLOOR_TASKS board tasks and
+        state whose `_meta.execution_mode` is "autonomous" keeps it). By default
+        (`apply_floor`), an agent below EVIDENCE_FLOOR_TASKS board tasks and
         EVIDENCE_FLOOR_HANDOFFS handoffs gets "insufficient evidence" and neither
-        the exemplary nor the probation flag.
+        the exemplary nor the probation flag. An agent with fewer than two applicable
+        metrics gets neither flag whatever the floor, because one metric is no evidence.
         """
         wf = shared_state.get("workflow", {})
         meta = shared_state.get("_meta", {})
@@ -1408,12 +1496,17 @@ class MetricsEngine:
         exemplary = overall > EXEMPLARY_THRESHOLD
         probation = overall < PROBATION_THRESHOLD
         note = ""
-        n_tasks = sum(1 for t in tasks if t.get("assigned_to") == agent_id)
+        n_tasks = sum(1 for t in tasks
+                      if (t.get("assigned_to") or t.get("proposed_agent")) == agent_id)
         n_handoffs = sum(1 for h in handoff_history
                          if agent_id in (h.get("from_agent"), h.get("to_agent")))
-        if apply_floor and n_tasks < EVIDENCE_FLOOR_TASKS and n_handoffs < EVIDENCE_FLOOR_HANDOFFS:
+        if len(live) < 2:
+            note = (f"insufficient evidence: {len(live)} applicable metric(s); "
+                    "a flag needs at least 2")
+        elif apply_floor and n_tasks < EVIDENCE_FLOOR_TASKS and n_handoffs < EVIDENCE_FLOOR_HANDOFFS:
             note = (f"insufficient evidence: {n_tasks} board task(s) and {n_handoffs} handoff(s); "
                     f"a flag needs {EVIDENCE_FLOOR_TASKS} tasks or {EVIDENCE_FLOOR_HANDOFFS} handoffs")
+        if note:
             exemplary = probation = False
             recommendations = [r for r in recommendations if not r.startswith("Consider promoting")]
 
@@ -1447,6 +1540,14 @@ class MetricsEngine:
 
         project_metrics = self.evaluate_project(project_id, shared_state, project_dir, task_board_data)
         overall_project = self.aggregate_project_score(project_metrics)
+        caps = evaluate_score_caps(
+            project_metrics, (shared_state.get("workflow") or {}).get("handoff_history") or [])
+        blocking = []
+        for cap in caps:
+            cap["inputs"]["overall_before_caps"] = round(overall_project, 2)
+            if cap["applied"]:
+                overall_project = min(overall_project, float(cap["ceiling"]))
+                blocking.append(f"{cap['id']}: overall capped at {cap['ceiling']} ({cap['reason']})")
 
         agent_evals = [
             self.evaluate_agent(agent_id, shared_state, task_board_data,
@@ -1493,6 +1594,7 @@ class MetricsEngine:
                 "drift_detected": [],
                 "pattern_issues": [],
                 "total_violations": total_violations,
+                "blocking_findings": blocking,
             },
             recommendations={
                 "improvement_areas": [m.metric for m in actionable_metrics],
@@ -1506,6 +1608,7 @@ class MetricsEngine:
                 ),
             },
             communication_efficiency=comms,
+            score_caps=caps,
         )
 
     def compute_communication_efficiency(self, shared_state: dict) -> dict:
@@ -1652,7 +1755,7 @@ def _reconcile_evaluation_inputs(
         }
     with plan_path.open(encoding="utf-8") as handle:
         plan = yaml.safe_load(handle) or {}
-    from .task_board import reconcile_plan_with_shared_state
+    from core.engine.task_board import reconcile_plan_with_shared_state
 
     baseline = copy.deepcopy(shared_state)
     execution = baseline.setdefault("execution", {})
@@ -1686,7 +1789,7 @@ def _reconcile_evaluation_inputs(
 
 def _load_project_data(project_id: str):
     """Load shared state and task board data for a project."""
-    from .shared_state_manager import SharedStateManager
+    from core.engine.shared_state_manager import SharedStateManager
 
     sm = SharedStateManager(project_id)
     state = sm.load()
