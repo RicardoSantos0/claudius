@@ -138,7 +138,8 @@ def init_db(db_path: Path | None = None, db_url: str | None = None) -> None:
                 timestamp    TEXT    NOT NULL,
                 intent       TEXT,
                 result_shape TEXT,
-                payload      TEXT
+                payload      TEXT,
+                dispatch_id  TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_project   ON agent_events(project_id);
             CREATE INDEX IF NOT EXISTS idx_agent     ON agent_events(agent_id);
@@ -309,6 +310,14 @@ def init_db(db_path: Path | None = None, db_url: str | None = None) -> None:
                 conn.execute(f"ALTER TABLE mas_agents ADD COLUMN {col_name} {col_type}")
             except Exception:
                 pass  # column already exists
+        # dispatch_id on events (prop-020-a2): nullable, additive; older rows stay NULL.
+        try:
+            conn.execute("ALTER TABLE agent_events ADD COLUMN dispatch_id TEXT")
+        except Exception:
+            pass  # column already exists
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agent_events_dispatch ON agent_events(dispatch_id)"
+        )
         _ROUTE_MIGRATION_COLS = [
             ("dispatch_id", "TEXT"),
             ("provider_reported_model", "TEXT"),
@@ -332,6 +341,50 @@ def init_db(db_path: Path | None = None, db_url: str | None = None) -> None:
         )
 
 
+_INSERT_EVENT_SQL = (
+    "INSERT INTO agent_events "
+    "(project_id, agent_id, action_type, timestamp, intent, result_shape, payload, dispatch_id) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+
+def payload_dispatch_id(payload: Optional[dict]) -> str | None:
+    """The dispatch id an event payload carries: its own, or its route selection's."""
+    if not isinstance(payload, dict):
+        return None
+    selection = payload.get("route_selection")
+    value = payload.get("dispatch_id") or (
+        selection.get("dispatch_id") if isinstance(selection, dict) else None
+    )
+    return str(value) if value else None
+
+
+def connect_readonly(db_path: Path) -> sqlite3.Connection:
+    """Open the SQLite store read-only (rows as ``sqlite3.Row``); closes on ``with`` exit.
+
+    Raises ``sqlite3.OperationalError`` when the file does not exist, and never
+    creates it.
+    """
+    conn = sqlite3.connect(
+        Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, factory=_ClosingConnection
+    )
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def tag_event_dispatch(action_id: str, dispatch_id: str, db_path: Path | None = None) -> None:
+    """Set the dispatch column on one event written moments ago (SQLite only)."""
+    url = _active_db_url(db_path=db_path)
+    if postgres_store.is_postgres_url(url):
+        return
+    with _get_connection(_sqlite_path(db_path, url)) as conn:
+        conn.execute(
+            "UPDATE agent_events SET dispatch_id = ? "
+            "WHERE json_extract(payload, '$.id') = ? AND dispatch_id IS NULL",
+            (dispatch_id, action_id),
+        )
+
+
 def append_event(
     project_id: str,
     agent_id: str,
@@ -341,8 +394,16 @@ def append_event(
     payload: Optional[dict] = None,
     db_path: Path | None = None,
     db_url: str | None = None,
+    conn: sqlite3.Connection | None = None,
+    dispatch_id: str | None = None,
 ) -> str:
-    """Append an event to the episodic log. Returns the action_id."""
+    """Append an event to the episodic log. Returns the action_id.
+
+    The dispatch column (SQLite) takes ``dispatch_id``, else the id the payload carries.
+
+    With ``conn`` the row is inserted on that open SQLite connection and left
+    uncommitted, so the caller's transaction owns it (state write plus event).
+    """
     action_id = str(uuid.uuid4())
     entry = make_log_entry(
         agent_id=agent_id,
@@ -355,6 +416,14 @@ def append_event(
         entry["params"]["inputs"] = payload
 
     ts = datetime.now(timezone.utc).isoformat()
+    dispatch_id = dispatch_id or payload_dispatch_id(payload)
+    if conn is not None:
+        conn.execute(
+            _INSERT_EVENT_SQL,
+            (project_id, agent_id, action_type, ts, intent, result_shape,
+             json.dumps(entry), dispatch_id),
+        )
+        return action_id
     resolved_url = _active_db_url(db_path=db_path, db_url=db_url)
     if postgres_store.is_postgres_url(resolved_url):
         return postgres_store.append_event(
@@ -369,14 +438,16 @@ def append_event(
         )
 
     sqlite_path = _sqlite_path(db_path, resolved_url)
+    from core.engine.store_guard import assert_no_conflicts, default_audit_path
+    assert_no_conflicts(
+        sqlite_path, default_audit_path() if db_path is None and db_url is None else None
+    )
     init_db(sqlite_path)
     with _get_connection(sqlite_path) as conn:
         conn.execute(
-            """INSERT INTO agent_events
-               (project_id, agent_id, action_type, timestamp, intent, result_shape, payload)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            _INSERT_EVENT_SQL,
             (project_id, agent_id, action_type, ts, intent, result_shape,
-             json.dumps(entry)),
+             json.dumps(entry), dispatch_id),
         )
     return action_id
 

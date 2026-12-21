@@ -21,6 +21,10 @@ All commands must be run from the **repo root** (the directory containing `pypro
   MAS prompt/MCP path instead of synchronizing private client formats.
 - Before `mas close`, durable provider-local learnings must be recorded through
   the normal handoff/shared-state flow or a curated `PROJECT_SUMMARY.md`.
+- `storage.new_projects_sql_authority` in `mas/system_config.yaml` (default `false`):
+  when `true`, `mas init` and `mas_init` create new projects under SQL authority.
+  Set it to `true` once existing projects have been imported with
+  `mas state import --from-yaml --all`.
 
 ## DB Registry Index (proj-YYYYMMDD-NNN-db-registry)
 
@@ -135,11 +139,31 @@ mas init    <slug-or-id>               # Initialize new project
 mas init    --mode=lite <slug>         # Lite mode: 3 phases, no consultation
 mas doctor                             # Runtime diagnostics
 mas status  <project-id>              # Current phase [lite], owner, pending handoffs
-mas resume  <project-id>              # Resume summary + next action
+mas resume  <project-id>              # Resume summary + next action; lists open questions older than 30 days
 mas state   <project-id>              # Full shared state dump
 mas pending <project-id>              # Unresolved handoffs
 mas decide  <project-id> --value … --rationale … [--alternative …] [--related-to …]  # Record a decision in both stores (MCP: mas_decide)
 mas consistency <project-id> [--json]  # Store drift check; exits 1 on a finding above low severity
+mas state import --from-yaml [<project-id>|--all] [--dry-run]  # Move YAML-authority projects into SQL after an online backup (MCP: mas_state_import)
+mas sync [<project-id>] [--dry-run]    # Repair: add missing events, re-render hand-edited files of a migrated project; skips a project another machine owns (MCP: mas_sync)
+mas close <project-id> [--preflight-only] [--force --decision <id>]  # Refuses while pending handoffs, open questions older than 30 days, released units without an approvals row, a missing memory_routing.yaml or repair debt remain (MCP: mas_close_preflight); --force needs a logged decision and records close_forced
+mas handoff-complete <project-id> <handoff-id> (--by-handoff <id> | --decision <id>) --reason <text>  # Complete a pending handoff; never touches an accepted or completed one (MCP: mas_handoff_complete)
+mas dispatches <project-id> [--agent] [--since] [--json]  # Read-only: id, agent, phase, time, route, receipt, served and answering handoffs (MCP: mas_dispatches)
+mas decisions  <project-id> [--filter <text>]  # Print the decision log (MCP: mas_decisions with filter)
+mas events     <project-id> [--action-type <t>] [--limit <n>]  # Numeric id, action UUID and dispatch id (MCP: mas_events with event_id)
+mas explain    <project-id> <numeric id or UUID>  # One event in full
+mas log-tokens <project-id> ... --dispatch-id <id or unique prefix>  # Exact provider counts, tagged with the dispatch
+# All governed reads go through mas/core/engine/readers.py on read-only connections.
+# MCP mas_query projects, filters, pages and counts state, decisions, handoffs, dispatches, events or a memory
+# full-text search (fields as dot paths; where: eq, ne, in, contains, gte, lte; limit 50, max 500; count_only;
+# reply at most 8,000 characters with a truncated notice). Shell clients use MasReader in mas/core/client.py.
+mas project handover <project-id>    # Release write ownership: writes handover/handover.json (MCP: mas_project_handover)
+mas project import   <project-id>    # Take ownership from the journal in one commit; idempotent (MCP: mas_project_import)
+mas projects                         # List project ids (MCP: mas_list_projects)
+# Topology B: a write on a machine that does not own the project (core_identity.owner_machine) is refused;
+# machines identify themselves with MAS_MACHINE_ID, else the hostname. mas state import --from-yaml (adopt) and the
+# all-projects import make the machine that runs them the owner and refuse a project another machine owns; mas project handover
+# needs a migrated project; mas close and mas sync do nothing on a project another machine owns.
 mas snapshot <project-id>             # Snapshot state at current phase
 mas roster                            # All registered agents
 mas prompt  <project-id> [agent-id]   # Assemble agent prompt (manual surface mode)
@@ -264,6 +288,32 @@ print a "Stale delegation" block for pending handoffs older than 14 days or olde
 than the latest decision. `mas pending <project> --expire-older-than <days>`
 (MCP: `mas_pending` `expire_older_than_days`) sets `expired` with a reason and
 prints each handoff it touched; it never changes accepted or completed ones.
+
+### Parent-side work and approvals (prop-003)
+
+Parent-side integration or release work runs on a self-dispatch: run
+`uv run mas prompt <project> master_orchestrator --surface <s> --json` first,
+do the work, then `mas ingest` it with task text 'release <unit>: <what>' and a
+payload `approvals: [{unit, variant, decision, commit, date}]`. Each row lands in
+`decisions.approvals`; a row without its approving decision, or sent by any agent
+other than the master, is skipped with a warning. An implementation decision
+names `covers_handoff` (or a bypass decision), or `mas consistency` exits 1.
+
+### Surface parity and the loaded-version guard (prop-028)
+
+CLI and MCP surfaces are held at parity by `mas/core/surface_parity.yaml`: every
+command and tool is paired, or one-sided with a reason, and
+`mas/tests/test_surface_parity.py` fails on an unmapped command or tool, on a
+pair that does not share its core call, and on a JSON-payload tool whose
+docstring omits a field its validator requires. JSON-payload tools return the
+validator's message (for example the missing `completion_criteria`) instead of
+raising. MCP twins added in release 2 include `mas_log_tokens`, `mas_tokens`,
+`mas_check_artifacts`, `mas_skill_usage`, `mas_reopen` and `mas_close` (same
+preflight and `--force --decision` rule as `mas close`). The MCP server records
+a fingerprint of `mas/core/**/*.py` at start and refuses every tool, naming the
+changed files and 'Restart mas-server', when the core on disk differs from what
+it loaded; restart `mas-server` after any engine change, and develop engine
+changes in a worktree, not the tree that serves live projects.
 
 ### Dispatch guard and standing rules (prop-001, prop-012)
 

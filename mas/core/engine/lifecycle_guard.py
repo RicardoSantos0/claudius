@@ -386,6 +386,47 @@ def format_stale_delegation_block(stale: list[dict]) -> list[str]:
     return lines
 
 
+CADENCE_MAX_DAYS = 60
+CADENCE_MAX_HANDOFFS = 150
+
+
+def cadence_overdue(state: dict, now: datetime | None = None) -> dict | None:
+    """prop-005: an active project past 60 days or 150 handoffs with no evaluation.
+
+    An evaluation exists when performance metrics or quality findings are recorded or
+    any handoff went to evaluator_agent. Returns days, handoffs and the crossed
+    limits, or None when the project is within cadence, closed or already evaluated.
+    """
+    ci = state.get("core_identity", {}) or {}
+    if str(ci.get("status") or "active") != "active":
+        return None
+    evaluation = state.get("evaluation", {}) or {}
+    history = (state.get("workflow", {}) or {}).get("handoff_history", []) or []
+    if evaluation.get("performance_metrics") or evaluation.get("quality_findings"):
+        return None
+    if any((h.get("to_agent") or h.get("to")) == "evaluator_agent" for h in history):
+        return None
+    created = _parse_time(ci.get("created_at"))
+    days = ((now or datetime.now(timezone.utc)) - created).days if created else 0
+    crossed = []
+    if days > CADENCE_MAX_DAYS:
+        crossed.append(f"over {CADENCE_MAX_DAYS} days")
+    if len(history) > CADENCE_MAX_HANDOFFS:
+        crossed.append(f"over {CADENCE_MAX_HANDOFFS} handoffs")
+    if not crossed:
+        return None
+    return {"days": days, "handoffs": len(history), "crossed": crossed}
+
+
+def format_cadence_line(overdue: dict | None) -> list[str]:
+    """Plain-text line for `mas status`; empty when within cadence."""
+    if not overdue:
+        return []
+    return [f"Cadence: {overdue['days']} days and {overdue['handoffs']} handoffs without an "
+            f"evaluation ({' and '.join(overdue['crossed'])}); run an interim evaluation "
+            "and trainer pass."]
+
+
 def select_expirable_handoffs(
     handoffs: list[dict],
     older_than_days: int,
