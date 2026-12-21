@@ -8,7 +8,7 @@ Capability Gap Certificates.
 import sys
 import json
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -457,7 +457,7 @@ class CapabilityRegistry:
             else f"No partial match reaches parameterization threshold ({PARAMETERIZATION_THRESHOLD:.0f}%)"
         )
 
-        data = self.load_registry()
+        self.load_registry()
         vh = self._load_version_history()
         seq = len(vh.get("version_history", {}).get("entries", [])) + 1
         cert_id = f"gap-{project_id}-{seq:03d}"
@@ -655,14 +655,15 @@ class CapabilityRegistry:
         except Exception:
             return []
 
-    def sync_db_capabilities(self) -> int:
+    def sync_db_capabilities(self, conn=None) -> int:
         """
         Overwrite the DB mas_agents.tools column with capability tags from
         the YAML registry. This fixes the mismatch where tools stored Claude
         tool names (Read, Bash) instead of semantic capability tags.
-        Returns the number of agents updated.
+        Returns the number of agents updated. With ``conn`` the updates run on
+        that caller-owned connection and the caller commits.
         """
-        if not self._use_default_registry:
+        if conn is None and not self._use_default_registry:
             raise RuntimeError("sync_db_capabilities requires the default registry path")
 
         data = self.load_registry()
@@ -674,20 +675,23 @@ class CapabilityRegistry:
         if not yaml_agents:
             return 0
 
+        def apply(c) -> int:
+            updated = 0
+            for agent_id, caps in yaml_agents.items():
+                c.execute(
+                    "UPDATE mas_agents SET tools = ? WHERE agent_id = ?",
+                    (json.dumps(caps), agent_id),
+                )
+                updated += c.execute("SELECT changes()").fetchone()[0]
+            return updated
+
+        if conn is not None:
+            return apply(conn)
         try:
             from core.db import _get_connection, DB_PATH, init_db
             init_db(DB_PATH)
-            updated = 0
-            with _get_connection(DB_PATH) as conn:
-                for agent_id, caps in yaml_agents.items():
-                    conn.execute(
-                        "UPDATE mas_agents SET tools = ? WHERE agent_id = ?",
-                        (json.dumps(caps), agent_id),
-                    )
-                    updated += conn.execute(
-                        "SELECT changes()"
-                    ).fetchone()[0]
-            return updated
+            with _get_connection(DB_PATH) as c:
+                return apply(c)
         except Exception as exc:
             raise RuntimeError(f"DB sync failed: {exc}") from exc
 

@@ -74,6 +74,26 @@ evaluation_policy:
       task_completion_rate: 2.0
       boundary_adherence: 2.0
       handoff_quality: 1.0
+    # prop-007: a flag (exemplary or probation) needs at least this much evidence for
+    # the agent, else the report says "insufficient evidence" and sets neither.
+    evidence_floor:
+      tasks: 5
+      handoffs: 10
+    # prop-007 flag evidence, check 5: only wrong-path records dated on or after this day
+    # count (prop-006 landed 2026-11-26); undated records always count.
+    withdrawal:
+      wrong_path_since: "2026-11-26"
+
+  # --- GOVERNANCE COMPLIANCE (prop-007, metric version 2) ---
+  # Reads three sources besides recorded write rejections: user_authorized_bypass
+  # decisions and dispatch_guard.log overrides (warnings, so logging a bypass is cheaper
+  # than hiding it), dispatch_guard.log blocks and handoffs ingest created without an
+  # accepted receipt (violations). _meta.path_errors are reported and never scored.
+  # Reports state metric_version; scores of other versions are not comparable.
+  governance_compliance:
+    metric_version: 2
+    violation_penalty: 7.5
+    warning_penalty: 2.5
 
   # --- EVALUATION CONSULTATION ---
   # ENFORCEMENT: this declarative block is enforced by the runtime via
@@ -161,9 +181,10 @@ evaluation_policy:
       implementation path and at least one mapped test path occur in changed_files.
       Paths are separator-normalized before comparison. Mismatch → finding.
     delivery_agent_obligation: >
-      canonical_engineer, integration_engineer, and reliability_engineer MUST grep tests/ for
-      the old value before committing any constant change (TP-007). Evaluator scores the outcome;
-      delivery agents are responsible for prevention.
+      Every delivery agent (canonical_engineer, integration_engineer, reliability_engineer,
+      analysis_engineer, nlp_taxonomy_specialist and ml_engineer) MUST grep tests/ for the old value or name before
+      committing any constant change, and before changing or removing a function signature
+      (TP-007). Evaluator scores the outcome; delivery agents are responsible for prevention.
 
   # --- NAMING CONVENTION QUALITY (TP-044) ---
   naming_convention_quality:

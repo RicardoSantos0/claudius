@@ -385,6 +385,8 @@ storage:
   provider: "filesystem"
   format: "yaml"
   backup_enabled: false
+  # true: `mas init` / `mas_init` create new projects under SQL authority (release 2).
+  new_projects_sql_authority: false
   snapshot_retention:
     delete_on_close: true
     keep_latest_after_close: 0
@@ -432,6 +434,7 @@ communication:
   wire_protocol_version: "1.0"
   wire_compliance_enforcement: "metric"  # metric (never governance violation)
   consultation_reasoning_max_words: 100  # optional reasoning field cap (wire rsn)
+  max_prompt_tokens_per_handoff: 2000000  # ingest refuses more without a cached split or --confirm-large --note
 
 # --- SKILL BRIDGE ---
 skill_access:

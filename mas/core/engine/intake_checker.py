@@ -15,6 +15,10 @@ Recommended items (5):
     stakeholders, dependencies, timeline_expectations,
     quality_expectations, prior_art
 
+Client-artifact items (5, flagged separately, explicit "none" passes):
+    house_conventions, artifact_stated_rules, shared_artifact_coupling,
+    hard_budget, must_not_change
+
 Usage as library:
     from core.engine.intake_checker import IntakeChecker
     checker = IntakeChecker()
@@ -58,6 +62,17 @@ RECOMMENDED_FIELDS = [
     "prior_art",
 ]
 
+# Client-artifact fields (prop-013). Each must be filled or set to an explicit
+# "none"; an empty value means intake never asked. They sit outside the 0.85
+# score so existing scoring is unchanged; analyze() reports the gaps separately.
+ARTIFACT_FIELDS = [
+    "house_conventions",
+    "artifact_stated_rules",
+    "shared_artifact_coupling",
+    "hard_budget",
+    "must_not_change",
+]
+
 QUALITY_THRESHOLD = 0.85
 
 
@@ -71,6 +86,7 @@ class CompletenessResult:
     recommended_missing: list[str]
     ambiguous: list[str]
     ready_for_handoff: bool
+    artifact_fields_missing: list[str] = field(default_factory=list)
 
 
 def _is_present(value: Any) -> bool:
@@ -130,6 +146,8 @@ class IntakeChecker:
             if isinstance(val, str) and 0 < len(val.strip()) < 10:
                 ambiguous.append(f)
 
+        artifact_missing = [f for f in ARTIFACT_FIELDS if not _is_present(spec.get(f))]
+
         r = len(required_present)
         rec = len(recommended_present)
         score = round((r / 7 * 0.7) + (rec / 5 * 0.3), 4)
@@ -145,6 +163,7 @@ class IntakeChecker:
             recommended_missing=recommended_missing,
             ambiguous=ambiguous,
             ready_for_handoff=ready,
+            artifact_fields_missing=artifact_missing,
         )
 
     def generate_questions(self, result: CompletenessResult,
@@ -181,6 +200,16 @@ class IntakeChecker:
                         "question": f"Can you expand on '{field_name}'? The current value seems brief.",
                         "round": round_number,
                     })
+
+        # Then missing client-artifact fields: "none" is an accepted answer
+        for field_name in result.artifact_fields_missing:
+            if len(questions) < max_questions:
+                questions.append({
+                    "field": field_name,
+                    "type": "artifact",
+                    "question": templates[field_name],
+                    "round": round_number,
+                })
 
         # Then missing recommended fields (if space)
         for field_name in result.recommended_missing:
@@ -262,7 +291,8 @@ class IntakeChecker:
             "quality_score": result.score,
             "ready_for_handoff": result.ready_for_handoff,
             "specification": spec,
-            "unresolved": result.required_missing + result.ambiguous,
+            "unresolved": (result.required_missing + result.ambiguous
+                           + result.artifact_fields_missing),
         }
 
         with open(spec_path, "w", encoding="utf-8") as f:
@@ -316,6 +346,26 @@ _QUESTION_TEMPLATES = {
     "quality_expectations": (
         "What quality bar applies? "
         "(e.g., production-ready, prototype, internal tool, specific test coverage)"
+    ),
+    "house_conventions": (
+        "Which house conventions apply (naming, formatting, review habits, tooling)? "
+        "Answer 'none' if there are none."
+    ),
+    "artifact_stated_rules": (
+        "Which rules do the client's own materials state (briefs, rubrics, style guides, "
+        "earlier decisions)? Answer 'none' if they state none."
+    ),
+    "shared_artifact_coupling": (
+        "Which artifacts are shared, and what else consumes each one? "
+        "Answer 'none' if nothing is shared."
+    ),
+    "hard_budget": (
+        "What hard limits apply (time, cost, tokens, reading load, class time)? "
+        "Answer 'none' if there are none."
+    ),
+    "must_not_change": (
+        "What must not change (files, interfaces, published behaviour)? "
+        "Answer 'none' if nothing is protected."
     ),
     "prior_art": (
         "Has anything similar been attempted before? "
@@ -377,6 +427,7 @@ def main_cli(args=None) -> int:
                 "ready_for_handoff": result.ready_for_handoff,
                 "required_missing": result.required_missing,
                 "recommended_missing": result.recommended_missing,
+                "artifact_fields_missing": result.artifact_fields_missing,
                 "ambiguous": result.ambiguous,
             }
             print(yaml.dump(out, default_flow_style=False, allow_unicode=True))

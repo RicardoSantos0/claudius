@@ -5,7 +5,7 @@ Reduces injected token count by filtering to only relevant fields.
 New standalone file — no imports from existing mas/core/ modules.
 """
 
-from typing import Any, Optional
+from typing import Optional
 
 # Fields always included in a summary (high signal, low token cost)
 SUMMARY_FIELDS = {

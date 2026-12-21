@@ -5,7 +5,7 @@ Initializes the configured SQL backend. ChromaDB is optional and not required
 for basic runtime startup.
 """
 
-from .log_helpers import init_db, DB_PATH
+from .log_helpers import init_db
 
 
 def main() -> None:

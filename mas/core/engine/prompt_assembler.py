@@ -16,6 +16,7 @@ from typing import Any
 
 import yaml
 
+from core.paths import mas_root, repo_root
 from core.utils.token_counter import TokenCounter
 from core.engine.context_compressor import compress, estimate_tokens
 from core.engine.agent_ids import normalize_agent_id
@@ -232,9 +233,8 @@ _token_counter = TokenCounter()
 
 logger = logging.getLogger(__name__)
 
-from core.paths import mas_root
 ROOT = mas_root()
-AGENTS_DIR = ROOT / "agents"
+AGENTS_DIR = repo_root() / "agents"
 
 # Maps agent_id → list of state paths the agent may read
 # Each path is "section.field" or "section" (all fields in section)
@@ -707,6 +707,15 @@ class PromptAssembler:
             self._assembly.bridge = bridge
         return bridge
 
+    @staticmethod
+    def _ensure_registry_projected() -> None:
+        """Re-project the registry tables if their sources changed; never blocks a prompt."""
+        try:
+            from core.engine.registry_projection import ensure_projected
+            ensure_projected()
+        except Exception as exc:
+            logger.warning("registry projection check failed: %s", exc)
+
     def _db_template_path(self, agent_id: str) -> str | None:
         """Query mas_agents for template_path. Returns None on any error or miss."""
         try:
@@ -1175,6 +1184,7 @@ class PromptAssembler:
     def _assemble(self, agent_id: str, state: dict,
                   extra_context: dict | None = None) -> str:
         canonical_agent_id = normalize_agent_id(agent_id) or agent_id
+        self._ensure_registry_projected()
         template = self.load_template(canonical_agent_id)
         stable_prefix = template.rstrip()
         rules_block = self._standing_rules_block(state, canonical_agent_id)
