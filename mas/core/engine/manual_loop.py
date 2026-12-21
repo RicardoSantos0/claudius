@@ -32,6 +32,7 @@ class IngestResult:
     delegated_to: str | None = None   # set when a delegation handoff was created
     delegation_handoff_id: str | None = None
     delegate_error: str | None = None
+    completed_handoff_id: str | None = None  # the pending handoff this ingest answered
     closed: bool = False
     decisions: int = 0
     artifacts: int = 0
@@ -41,6 +42,7 @@ class IngestResult:
     parse_errors: list[str] = field(default_factory=list)
     knowledge_request: dict | None = None
     dispatch_verification: dict = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
 
 def _event_inputs(row: dict) -> dict:
@@ -109,6 +111,7 @@ def verify_manual_dispatch(
         "source": selection.get("source"),
         "route_action_id": selection_action_id,
         "stable_prefix_sha256": selection.get("stable_prefix_sha256"),
+        "served_handoff_id": selection.get("served_handoff_id"),
     }
     if not receipt:
         return {
@@ -222,23 +225,106 @@ def verify_manual_dispatch(
     }
 
 
+_TASK_TEXT_LIMIT = 200
+
+
+def _lint_status(project_id: str, acting: str, phase: str, status: str, handoff_id: str) -> None:
+    """Record MAS.OUTPUT.UNKNOWN_STATUS when the reply's wire status is unknown."""
+    from core.engine.output_linter import check_unknown_status
+
+    findings = check_unknown_status(status, acting)
+    if not findings:
+        return
+    try:
+        from core.engine.event_recorder import EventRecorder
+
+        EventRecorder().record_simple(
+            project_id=project_id,
+            actor=acting,
+            action_type="output_lint",
+            intent=f"Unknown wire status on ingest handoff {handoff_id}",
+            phase=phase,
+            payload={"findings": findings, "handoff_id": handoff_id},
+        )
+    except Exception:
+        pass
+
+
+def _task_text(parsed, phase: str) -> str:
+    """Handoff task text: the wire summary, else rsn, else the old default.
+
+    The default says nothing about the work, so output_lint flags it.
+    """
+    wire = parsed.raw_wire or {}
+    for candidate in (wire.get("summary"), wire.get("sum"), parsed.reasoning):
+        if isinstance(candidate, str) and candidate.strip():
+            return " ".join(candidate.split())[:_TASK_TEXT_LIMIT]
+    return f"{phase} phase output (manual ingest)"
+
+
+def _record_approvals(sm, wire: dict, acting: str, handoff_id: str) -> list[str]:
+    """prop-003: a release ingest writes one decisions.approvals row per approval.
+
+    The payload carries `approvals` (a list) or `approval` (one dict) with unit,
+    variant, decision (the approving decision), commit and date. Only the master
+    owns the register; a row that cites no decision is refused, not guessed.
+    """
+    raw = wire.get("approvals") or wire.get("approval") or []
+    rows = [raw] if isinstance(raw, dict) else list(raw) if isinstance(raw, list) else []
+    problems: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict) or not str(row.get("decision") or "").strip():
+            problems.append("approval row skipped: it must cite its approving decision")
+        elif acting != "master_orchestrator":
+            problems.append("approval row skipped: only master_orchestrator writes decisions.approvals")
+        else:
+            written = sm.append(
+                "master_orchestrator", "decisions", "approvals",
+                {**row, "handoff_id": handoff_id},
+            )
+            if not written.success:
+                problems.append(f"approval row refused: {written.reason}")
+    return problems
+
+
+_DEFAULT_MAX_PROMPT_TOKENS = 2_000_000
+
+
+def _max_prompt_tokens() -> int:
+    """Per-handoff prompt-count bound (system_config communication block)."""
+    try:
+        from core.utils.config import load_config
+
+        value = (load_config().get("communication") or {}).get(
+            "max_prompt_tokens_per_handoff"
+        )
+        return int(value) if value else _DEFAULT_MAX_PROMPT_TOKENS
+    except Exception:
+        return _DEFAULT_MAX_PROMPT_TOKENS
+
+
 def apply_ingest(
     project_id: str,
     raw: str,
     agent_id: str | None = None,
     dispatch_receipt: dict | None = None,
+    confirm_large: bool = False,
+    note: str = "",
 ) -> IngestResult:
     """Parse `raw` and apply it to `project_id`'s governed state. Returns IngestResult.
 
     Raises only if the primary handoff cannot be recorded (a delegation failure is
     captured non-fatally in IngestResult.delegate_error).
     """
-    from core.engine.response_parser import ResponseParser
+    from time import perf_counter
+
+    from core.engine.response_parser import ResponseParser, status_ends_phase
     from core.engine.shared_state_manager import SharedStateManager
     from core.engine.handoff_engine import HandoffEngine
     from core.engine.orchestration_loop import OrchestrationLoop, LoopConfig, _next_phase
     from core.engine.agent_ids import normalize_agent_id
 
+    started = perf_counter()
     parsed = ResponseParser().parse(raw)
 
     sm = SharedStateManager(project_id)
@@ -249,6 +335,16 @@ def apply_ingest(
     mode = wf.get("mode", "standard")
     loop = OrchestrationLoop(LoopConfig(project_id=project_id))
     acting = (normalize_agent_id(agent_id) or agent_id) if agent_id else loop._determine_next_agent(state)
+    if (
+        parsed.next_action == "advance_phase"
+        and "next_action" in parsed.raw_wire
+        and acting != "master_orchestrator"
+        and not status_ends_phase(parsed.status)
+    ):
+        # prop-004: only master_orchestrator may force an advance with a bare
+        # next_action; a worker must end its phase with a phase-ending status.
+        parsed.next_action = "wait"
+        parsed.parse_errors.append("advance_phase_requires_master_orchestrator")
     dispatch_verification = verify_manual_dispatch(
         project_id, acting, phase, dispatch_receipt
     )
@@ -263,7 +359,9 @@ def apply_ingest(
         raise RuntimeError(
             "manual dispatch receipt gate blocked state-changing action: "
             f"{dispatch_verification['status']} — "
-            f"{dispatch_verification['reason']}"
+            f"{dispatch_verification['reason']}. Parent-side work needs a "
+            f"self-dispatch first: uv run mas prompt {project_id} "
+            "master_orchestrator --surface <s> --json"
         )
     completion_tokens = 0
     try:
@@ -275,6 +373,28 @@ def apply_ingest(
     prompt_tokens = int(receipt_usage.get("input_tokens", 0) or 0)
     if "output_tokens" in receipt_usage:
         completion_tokens = int(receipt_usage["output_tokens"])
+    # prop-010: refuse an implausible prompt count that carries no cache split
+    # (a 300M figure was recorded once, prompt count including cache reads).
+    has_split = bool(
+        receipt_usage.get("cached_input_tokens")
+        or receipt_usage.get("cache_creation_input_tokens")
+    )
+    bound = _max_prompt_tokens()
+    large_note = ""
+    if prompt_tokens > bound and not has_split:
+        if not (confirm_large and note.strip()):
+            raise ValueError(
+                f"reported prompt count {prompt_tokens:,} exceeds the bound "
+                f"{bound:,} and carries no cached split: pass --cached-input "
+                "(and --cache-write), or --confirm-large with --note"
+            )
+        large_note = note.strip()
+    warnings: list[str] = []
+    if dispatch_receipt and prompt_tokens == 0:
+        warnings.append(
+            "receipt-bearing ingest records zero prompt tokens; record the "
+            "provider counts with `mas log-tokens`"
+        )
     if parsed.next_action == "advance_phase":
         from core.engine.lifecycle_guard import (
             check_phase_transition,
@@ -314,116 +434,150 @@ def apply_ingest(
 
     # Record the agent's work as a governed handoff (master -> acting) and accept it.
     he = HandoffEngine()
-    handoff = he.create(
-        sm=sm, from_agent="master_orchestrator", to_agent=acting, phase=phase,
-        task_description=f"{phase} phase output (manual ingest)",
-        payload={
-            "summary": parsed.reasoning or f"{acting} completed {phase}",
-            "artifacts_produced": parsed.artifacts,
-            "decisions_made": parsed.decisions,
-            "open_questions": [],
-            "constraints_for_next": [],
-            "shared_state_fields_modified": [],
-            "dispatch_verification": dispatch_verification,
-        },
-        token_usage={
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        },
-    )
-    hid = handoff.get("handoff_id", "")
-    he.accept(sm=sm, handoff_id=hid)
-    if dispatch_receipt:
-        from core.engine.event_recorder import EventRecorder
+    # prop-002: an ingest against a dispatch answers the pending handoff that
+    # dispatch served, but only when the receipt names that very dispatch and
+    # passed verification.
+    served = dispatch_verification.get("served_handoff_id")
+    if not (
+        served
+        and dispatch_receipt
+        and str(dispatch_receipt.get("dispatch_id") or "")
+        == dispatch_verification.get("dispatch_id")
+        and dispatch_verification.get("accepted")
+        and he._is_pending(sm, served)
+    ):
+        served = None
+    with sm.staged() as stage:
+        handoff = he.create(
+            sm=sm, from_agent="master_orchestrator", to_agent=acting, phase=phase,
+            task_description=_task_text(parsed, phase),
+            answers_handoff=served,
+            payload={
+                "summary": parsed.reasoning or f"{acting} completed {phase}",
+                "artifacts_produced": parsed.artifacts,
+                "decisions_made": parsed.decisions,
+                "open_questions": [],
+                "constraints_for_next": [],
+                "shared_state_fields_modified": [],
+                "dispatch_verification": dispatch_verification,
+            },
+            token_usage={
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+                "cached_input_tokens": int(
+                    receipt_usage.get("cached_input_tokens", 0) or 0
+                ),
+            },
+        )
+        hid = handoff.get("handoff_id", "")
+        he.accept(sm=sm, handoff_id=hid)
+        _lint_status(project_id, acting, phase, parsed.status, hid)
+        warnings.extend(_record_approvals(sm, parsed.raw_wire, acting, hid))
+        if served:
+            he.complete(sm=sm, handoff_id=served, completed_by=hid)
+        if dispatch_receipt:
+            from core.engine.handoff_engine import _emit
 
-        EventRecorder().record_simple(
-            project_id=project_id,
-            actor=acting,
-            action_type="dispatch_receipt",
-            intent=(
-                f"Manual dispatch receipt {dispatch_verification['status']}"
-            ),
-            phase=phase,
-            payload=dispatch_verification,
-        )
-    try:
-        from core.db import record_manual_tokens, record_route_telemetry
+            _emit(
+                sm, acting, "dispatch_receipt",
+                f"Manual dispatch receipt {dispatch_verification['status']}",
+                phase=phase, payload=dispatch_verification,
+            )
+        try:
+            from core.db import record_manual_tokens, record_route_telemetry
 
-        verification_status = str(
-            dispatch_verification.get("status") or ""
-        )
-        measurement_source = {
-            "provider_reported": "provider_reported",
-            "client_attested": "client_attested",
-            "operator_attested": "operator_attested",
-        }.get(verification_status, "heuristic_estimate")
-        record_manual_tokens(
-            project_id,
-            acting,
-            tokens_prompt=prompt_tokens,
-            tokens_completion=completion_tokens,
-            note=f"response ingested for {acting} (manual-mode output)",
-            measurement_source=measurement_source,
-            cached_input_tokens=receipt_usage.get("cached_input_tokens"),
-            cache_creation_input_tokens=receipt_usage.get(
-                "cache_creation_input_tokens"
-            ),
-            billable_input_tokens=receipt_usage.get("billable_input_tokens"),
-            provider=dispatch_verification.get("reported_provider"),
-            model=dispatch_verification.get("reported_model"),
-            provider_request_id=receipt_usage.get("provider_request_id"),
-            stable_prefix_sha256=dispatch_verification.get(
-                "stable_prefix_sha256"
-            ),
-        )
-        if dispatch_verification.get("accepted") and receipt_usage:
-            record_route_telemetry(
-                {
+            verification_status = str(dispatch_verification.get("status") or "")
+            measurement_source = {
+                "provider_reported": "provider_reported",
+                "client_attested": "client_attested",
+                "operator_attested": "operator_attested",
+            }.get(verification_status, "heuristic_estimate")
+            token_kwargs = dict(
+                tokens_prompt=prompt_tokens,
+                tokens_completion=completion_tokens,
+                note=f"response ingested for {acting} (manual-mode output)",
+                measurement_source=measurement_source,
+                cached_input_tokens=receipt_usage.get("cached_input_tokens"),
+                cache_creation_input_tokens=receipt_usage.get(
+                    "cache_creation_input_tokens"
+                ),
+                billable_input_tokens=receipt_usage.get("billable_input_tokens"),
+                provider=dispatch_verification.get("reported_provider"),
+                model=dispatch_verification.get("reported_model"),
+                provider_request_id=receipt_usage.get("provider_request_id"),
+                stable_prefix_sha256=dispatch_verification.get("stable_prefix_sha256"),
+                confirm_large_note=large_note or None,
+            )
+            route_metadata = None
+            if dispatch_verification.get("accepted") and receipt_usage:
+                route_metadata = {
                     "project_id": project_id,
                     "agent_id": acting,
-                    "route_action_id": dispatch_verification.get(
-                        "route_action_id"
-                    ),
+                    "route_action_id": dispatch_verification.get("route_action_id"),
                     "dispatch_id": dispatch_verification.get("dispatch_id"),
-                    "provider_catalog": dispatch_verification.get(
-                        "provider_catalog"
-                    ),
-                    "provider": dispatch_verification.get(
-                        "reported_provider"
-                    ),
+                    "provider_catalog": dispatch_verification.get("provider_catalog"),
+                    "provider": dispatch_verification.get("reported_provider"),
                     "model": dispatch_verification.get("selected_model"),
-                    "provider_reported_model": dispatch_verification.get(
-                        "reported_model"
-                    ),
-                    "provider_request_id": receipt_usage.get(
-                        "provider_request_id"
-                    ),
+                    "provider_reported_model": dispatch_verification.get("reported_model"),
+                    "provider_request_id": receipt_usage.get("provider_request_id"),
                     "profile": dispatch_verification.get("profile"),
                     "phase": phase,
                     "source": dispatch_verification.get("source"),
-                    "verification_source": dispatch_verification.get(
-                        "evidence"
-                    ),
+                    "verification_source": dispatch_verification.get("evidence"),
                     "stable_prefix_sha256": dispatch_verification.get(
                         "stable_prefix_sha256"
                     ),
                     "input_tokens": receipt_usage.get("input_tokens"),
                     "output_tokens": receipt_usage.get("output_tokens"),
-                    "cached_input_tokens": receipt_usage.get(
-                        "cached_input_tokens"
-                    ),
+                    "cached_input_tokens": receipt_usage.get("cached_input_tokens"),
                     "cache_creation_input_tokens": receipt_usage.get(
                         "cache_creation_input_tokens"
                     ),
-                    "billable_input_tokens": receipt_usage.get(
-                        "billable_input_tokens"
-                    ),
+                    "billable_input_tokens": receipt_usage.get("billable_input_tokens"),
                     "success": True,
                 }
-            )
-    except Exception:
-        pass
+            if stage is None:
+                record_manual_tokens(project_id, acting, **token_kwargs)
+                if route_metadata:
+                    record_route_telemetry(route_metadata)
+            else:
+                # Migrated project: the token record and the route row ride the
+                # handoff's transaction, so all three are in SQL together or not at all.
+                from core.db import _resolved_sqlite_path
+                from core.engine.route_telemetry import RouteTelemetryStore
+
+                store = (
+                    RouteTelemetryStore(_resolved_sqlite_path(None))
+                    if route_metadata else None
+                )
+
+                def write_ledger(conn) -> None:
+                    record_manual_tokens(project_id, acting, conn=conn, **token_kwargs)
+                    if store is not None:
+                        store.record_on(conn, route_metadata)
+
+                stage.extras.append(write_ledger)
+        except Exception:
+            if stage is not None:
+                raise
+
+        # One observability sample per ingest (prop-020-a2), written once the
+        # ingest has committed: after the staged commit on a migrated project, so a
+        # refused ingest leaves none. Unmigrated: after the last write above.
+        from core.engine.handoff_engine import _after_commit
+        from core.engine.observability import correlation_id_from_state, sample_call
+
+        _after_commit(sm, lambda: sample_call(
+            "ingest.manual", project_id=project_id, actor=acting, started=started,
+            correlation_id=correlation_id_from_state(state),
+            details={
+                "phase": phase, "handoff_id": hid,
+                "dispatch_id": dispatch_verification.get("dispatch_id"),
+                "dispatch_status": dispatch_verification.get("status"),
+                "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+            },
+        ))
 
     result = IngestResult(
         phase_before=phase, phase_after=phase, acting_agent=acting,
@@ -435,6 +589,8 @@ def apply_ingest(
         parse_errors=list(parsed.parse_errors),
         knowledge_request=parsed.knowledge_request,
         dispatch_verification=dispatch_verification,
+        completed_handoff_id=served,
+        warnings=warnings,
     )
 
     # Persist wire-protocol decisions and artifact references in the canonical

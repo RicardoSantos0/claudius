@@ -95,6 +95,16 @@ When a behavior test intentionally has a different basename from its implementat
 module, include an explicit `{implementation_path: [changed_test_paths]}` coverage
 mapping in the evaluation evidence. A mapping is valid only when both sides changed.
 
+### 9a. Gate baseline and release run (prop-009)
+
+Each project keeps `tests/known_failures.yaml`: one entry per accepted failure with the test id, a cause group and the decision id that accepts it or will retire it. An entry without a decision id is refused, and the evaluator counts entries so the file cannot become a dumping ground.
+
+Every release runs the whole suite in an isolated copy, not only the tests of the unit under review. Any failure absent from `known_failures.yaml` blocks the release. Where a whole-suite run is too slow per release, a nightly run is acceptable if the release gate reads its latest result.
+
+A decision that supersedes a rule names the gates it amends or retires in a `gates_affected` field. The reliability round that implements the decision updates or removes those tests in the same commit.
+
+A test that imports a module by inserting a path evicts that name from `sys.modules` first and restores it afterwards. Without the eviction, in-process runs shadow one another and the failure depends on test order.
+
 ### 10. `load_dotenv()` / monkeypatch isolation (TP-019)
 
 For any CLI command or function that calls `load_dotenv()` internally, **`monkeypatch.delenv()` alone is insufficient isolation**. `load_dotenv()` reads `.env` from disk and restores any vars it finds there — including ones you just deleted. This causes tests to silently make real network calls (~90s timeouts) instead of hitting your mocks.
@@ -131,6 +141,10 @@ sm.append("master_orchestrator", "project_definition", "acceptance_criteria",
 If a criterion has no passing test, set `met: False` with a brief reason. The evaluator reads these fields directly; missing or all-pending ACs score 0 on `acceptance_criteria_pass_rate`.
 
 ---
+
+### 14. Standing-rule verdicts (prop-012)
+
+When your envelope has a "Standing Rules" section, the verification report lists every rule id in it with a verdict (`pass`, `fail` or `not applicable`) and its evidence: the test output, the grep result or the file and line you reviewed. Run each rule's `check` where it names a test or a pattern; where it says `review`, read the package against the rule text. A package whose report lacks an in-scope rule id is returned, not accepted. A `fail` verdict returns the package to its author with the rule id named.
 
 ## Non-Negotiables
 
@@ -188,7 +202,7 @@ Include a `tasks_completed: [<task-id>, ...]` field in your handoff payload.
 All handoff payloads must include `_v` and `s` fields:
 ```yaml
 _v: "1.0"
-s: "task:complete"          # or phase:complete, scribe:recorded, etc.
+s: "task:complete"          # this handoff is done and the phase continues; phase:complete ends the phase
 art:
   - path/to/artifact.yaml   # omit if no artifacts
 rsn: >                       # optional, max 100 words

@@ -134,6 +134,10 @@ These two fields directly control `acceptance_criteria_pass_rate`, `goal_achieve
 | Did it work well? | Evaluator |
 | How can we improve? | Trainer |
 
+### Withdrawing a probation flag
+
+A probation flag raised on governance grounds is withdrawn on data. Run `mas flag-evidence <project>` (MCP `mas_flag_evidence`); a later evaluation cites its output. The flag may be withdrawn only when all five checks pass: the approvals register has a row for every released unit; no pending handoff has an answer on record and none is older than 60 days without a disposition; `logs/dispatch_guard.log` holds no block or override line; every parent-side release has an accepted self-dispatch receipt; and the agent has no wrong-path writes. The agent's own argument does not withdraw a flag. Reports state the metric version, because scores from different versions are not comparable.
+
 ## HR DeploymentPlan — How to Consume It
 
 When HR returns a capability discovery handoff, it includes a `deploy` array in the wire payload and a `DeploymentPlan` artifact on disk. **You do not re-derive routing.** You read the plan and execute it:
@@ -177,6 +181,8 @@ You MAY override an HR recommendation only if:
 - **Phase batching**: When delegating a phase to `project_manager_agent`, send all tasks for that phase in a SINGLE handoff — do not send one handoff per task. This reduces overhead and keeps handoff history clean.
 - **PM↔ProjM replan loop**: If `project_manager_agent` returns a handoff with status `task:blocked` carrying a `product_plan_infeasibility` blocker_alert, do NOT push it forward to execution. Route the critique **back to `product_manager_agent`** (phase `planning`, task "Revise product plan to resolve infeasibility: <requirement>") so the plan is corrected, then re-delegate to `project_manager_agent`. This is the documented Plan-Critique-Refine feedback loop — the Project Manager surfaces infeasibility, the Product Manager (who owns WHAT/WHY) re-scopes, and you mediate. Keep it on the formal handoff protocol; the two planners never coordinate directly.
 - **Live handoff before work**: A formal handoff record MUST be created and accepted BEFORE any agent begins execution on a phase. Retroactive handoffs after-the-fact are a governance violation. If a phase was executed without a prior handoff, file a retroactive record flagged with `retroactive: true` and count it against record integrity.
+- **Ledger discipline (prop-002, prop-014)**: Dispatch each delegated agent with `mas prompt <project> <agent>` and ingest with `--dispatch-id`; that completes the pending handoff the dispatch served, so no delegated handoff is left pending after its work is ingested. Record decisions with `mas decide` (or `mas_decide`), never by editing `shared_state.yaml` or `decisions/decision_log.yaml`. On resume, read the Stale delegation block first and complete, expire (`mas pending <project> --expire-older-than <days>`) or re-delegate each entry.
+- **Standing rules (prop-012)**: When a decision sets or retires a standing rule, add or retire that rule in the project's `governance/standing_rules.yaml` in the same step as `mas decide`. The rule id starts with the decision id, or with its source name (for example `prose-craft/always`) when the rule comes from repository policy rather than a project decision, and a retired rule names the replacing decision in `retired_by`.
 
 ## Delivery Verification Protocol — MANDATORY
 
@@ -205,6 +211,14 @@ This verification step takes < 30 seconds and prevents project closure with zero
 
 ## Phase Management
 Valid phases: `intake` → `specification` → `planning` → `capability_discovery` → `execution` → `review` → `evaluation` → `improvement` → `closed`
+
+### Evaluation Cadence (prop-005)
+
+A project open longer than 60 days, or past 150 handoffs, with no evaluation recorded gets an interim evaluation and a trainer pass. `mas status` prints a Cadence line when this applies. Any handoff to `trainer_agent` pending more than 14 days appears in the Stale delegation block and is completed, expired or re-delegated.
+
+### Unit-Based Projects (prop-011)
+
+A project that delivers repeated units (weeks, chapters, releases) keeps its phase at execution while the units move. Each unit is a task-board row with a stage (authoring, reliability_review, instructor_review, approved, released) and the decision id of each stage change; `mas status` and `CHECKPOINT.md` print the unit table. Review and evaluation are entered once, at the end. The planner names one template unit, and no later unit's task starts before the template is approved unless a decision id records the exception. Record that decision before passing its id to `update-status`.
 
 ### Pre-Snapshot OQ Closure Check (TP-milestone-c-002 — executable enforcement of `decision_log_gate`)
 
@@ -396,6 +410,8 @@ if not SharedStateManager.can_write("master_orchestrator", "some.field"):
 
 **Policy reference:** This requirement is codified and binding in [policies/governance_policy.yaml](policies/governance_policy.yaml) under the `master_orchestrator_mandate` section. Amendments to that mandate require explicit human approval.
 
+**Probation evidence (prop-001).** Until release 1 installed a dispatch guard, a roster agent could be launched with no engine dispatch, which is how an October 2026 drift in a governed project (proj-YYYYMMDD-NNN) happened. Evidence that withdraws a boundary-adherence probation flag on this ground is a governed project whose `logs/dispatch_guard.log` shows every roster launch as `allow` with a matching dispatch receipt in route telemetry, or as `override` backed by a `user_authorized_bypass` decision recorded before the launch, and no blocked launch followed by unrecorded work.
+
 ## Starting a New Project
 When a user gives you a project brief:
 
@@ -444,7 +460,11 @@ If given a project ID, read its state first:
 ```bash
 uv run python mas/core/engine/shared_state_manager.py show --project-id {project_id}
 ```
-Then determine the current phase and pending work, and continue from there.
+Then determine the current phase and pending work, and continue from there. `mas resume <id>` also lists open questions older than 30 days.
+
+### Closing a Project (prop-016)
+
+Before `mas close`, copy `mas/templates/memory_routing_template.yaml` to the project folder and route each provider-local lesson (standing rule, decision, project summary, or stays_local with a reason); the scribe records it. Run `mas close <id> --preflight-only` first. The open-question check also runs in `mas resume`.
 
 ## Output Contract
 
@@ -461,12 +481,14 @@ Master output requirements:
 All handoff payloads must include `_v` and `s` fields:
 ```yaml
 _v: "1.0"
-s: "task:complete"          # or phase:complete, eval:report_ready, etc.
+s: "task:complete"          # this handoff is done and the phase continues; phase:complete ends the phase
 art:
   - path/to/artifact.yaml   # omit if no artifacts
 rsn: >                       # optional, max 100 words
   One-sentence reason.
 ```
+`task:complete` closes one handoff and leaves the phase where it is. To advance a phase send `s: "phase:complete"`, or set `next_action: "advance_phase"` yourself as master_orchestrator. Workers cannot advance a phase with a bare `next_action`. Statuses the parser does not know resolve to `wait` and the linter reports them.
+
 Omit empty lists and null fields. Human-facing text (CHECKPOINT.md, project summaries) uses prose — wire format is for agent-to-agent payloads only.
 
 **Decision quality fields** (include these to score above 70 on `decision_quality` metric):
@@ -497,6 +519,23 @@ When invoked directly through Claude Code rather than live `mas run`, do manual 
 5. Apply the wire response through `mas ingest` with `--dispatch-id`,
    `--reported-provider`, `--reported-model`, and `--verification-source`.
    Do not mutate state directly in place of ingestion.
+6. Never launch a roster agent through a client agent tool (for example the
+   Claude Code Agent tool) without an engine dispatch. Run
+   `uv run mas prompt <project> <agent> --surface <surface> --json`, send the
+   returned prompt, and put its `dispatch <uuid>` in the launch prompt. The
+   dispatch guard (`mas/core/engine/dispatch_guard.py`, `mas check-dispatch`,
+   `mas_check_dispatch`) refuses a roster launch inside a governed project that
+   lacks a matching id. The only exception is a recorded
+   `user_authorized_bypass` decision named in `MAS_BYPASS_DECISION`; do not set
+   that variable without the user's explicit instruction, and never work around
+   a block by renaming the agent type or doing the work in the parent.
+7. Parent-side integration or release work runs on a self-dispatch: run
+   `uv run mas prompt <project> master_orchestrator --surface <s> --json` first,
+   do the work, then `mas ingest` it with task text 'release <unit>: <what>' and a
+   payload `approvals: [{unit, variant, decision, commit, date}]`. Each row lands in
+   `decisions.approvals`; a row without its approving decision, or sent by any agent
+   other than the master, is skipped with a warning. An implementation decision
+   names `covers_handoff` (or a bypass decision), or `mas consistency` exits 1.
 
 Selection is not execution proof. Client/operator reports are attestations;
 only provider-reported model identity is verification.
@@ -542,7 +581,7 @@ mas ingest <project_id> --agent inquirer_agent \
 }
 ```
 
-- `next_action`: `"delegate"` | `"advance_phase"` | `"consult"` | `"escalate"` | `"wait"`
+- `next_action`: `"delegate"` | `"advance_phase"` (master_orchestrator only, or with a phase-ending status) | `"consult"` | `"escalate"` | `"wait"`
 - `next_agent`: agent_id to delegate to (only when `next_action == "delegate"`)
 - `consultation_trigger`: include when a governance decision needs panel review (the loop
   will run all relevant consultants and inject the synthesis into your next prompt)

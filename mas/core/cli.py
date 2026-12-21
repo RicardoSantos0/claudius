@@ -202,6 +202,29 @@ def _pending_handoffs_from_state(state: dict) -> list[dict]:
     return [h for h in history if _handoff_acceptance_status(h) == "pending"]
 
 
+def _serving_handoff(project_id: str, agent_id: str, explicit: str | None = None) -> str | None:
+    """Pending handoff a dispatch to `agent_id` serves (prop-002); a bad --handoff-id is an error."""
+    from core.engine.handoff_engine import HandoffEngine
+    from core.engine.shared_state_manager import SharedStateManager
+
+    sm = SharedStateManager(project_id)
+    if not sm.exists():
+        return None
+    try:
+        return HandoffEngine().serving_handoff(sm, agent_id, explicit)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def _stale_block_lines(state: dict) -> list[str]:
+    from core.engine.lifecycle_guard import (
+        format_stale_delegation_block,
+        stale_delegations,
+    )
+
+    return format_stale_delegation_block(stale_delegations(state))
+
+
 def _assemble_prompt(
     project_id: str,
     agent_id: str,
@@ -384,6 +407,9 @@ def init(name_or_id: str, request_id: str, mode: str, target_area: str | None):
         sys.exit(0)
 
     sm.initialize(request_id=request_id, mode=mode)
+    from core.utils.config import load_config
+    if load_config().get("storage", {}).get("new_projects_sql_authority"):
+        sm.adopt_sql_authority()
 
     # Record the target repo area (if given) so projects can be grouped/queried by
     # where they make changes — `mas rollup --area <AREA>` (F2).
@@ -658,7 +684,8 @@ def _doctor_project_health(project_id: str) -> list[tuple[str, str, str]]:
         rec_events = _qe(project_id=project_id, action_type="skill_recommended", limit=50)
         used_events = _qe(project_id=project_id, action_type="skill_invoked", limit=50)
         skipped_events = _qe(project_id=project_id, action_type="skill_skipped", limit=50)
-        required_rec = [e for e in rec_events if (e.get("payload") or {}).get("required")]
+        from core.engine.manual_loop import _event_inputs
+        required_rec = [e for e in rec_events if _event_inputs(e).get("required")]
         if required_rec and not used_events:
             add("warn", "skills", f"{len(required_rec)} required skill(s) recommended but none invoked")
         elif skipped_events:
@@ -873,6 +900,27 @@ def doctor(project_id: str | None):
     except Exception as exc:
         add("warn", "project_layout", f"layout audit failed: {exc}")
 
+    # SQL authority (prop-030): hand edits of rendered files and unmigrated projects.
+    try:
+        from core.engine.state_import import authority_status
+        auth = authority_status(Path(projects_dir))
+        if auth["drifted"]:
+            add("warn", "state_render_hash",
+                f"{len(auth['drifted'])} migrated project(s) have rendered files that differ "
+                f"from SQL (hand edit); `mas sync <project>` re-renders and keeps a copy: "
+                f"{auth['drifted']}")
+        else:
+            add("ok", "state_render_hash",
+                f"{auth['migrated']} migrated project(s), rendered files match SQL")
+        if auth["unmigrated"]:
+            add("warn", "state_unmigrated",
+                f"{len(auth['unmigrated'])} project(s) still use YAML authority; "
+                f"`mas state import --from-yaml --all` migrates them: {auth['unmigrated']}")
+        else:
+            add("ok", "state_unmigrated", "every project with state is migrated")
+    except Exception as exc:
+        add("warn", "state_authority", f"authority check failed: {exc}")
+
     # Runtime mode: source-tree clone, or installed wheel backed by a workspace.
     from core.paths import is_installed, is_workspace_initialized, workspace_root
     if not is_installed():
@@ -910,13 +958,23 @@ def doctor(project_id: str | None):
                 add("ok", "database_integrity", "PRAGMA quick_check=ok")
             else:
                 add("fail", "database_integrity", str(integrity))
+            size = sum(f.stat().st_size for f in (db_path, Path(f"{db_path}-wal")) if f.exists())
+            add("ok", "database_size", f"{size / 1_048_576:.1f} MiB ({size} bytes, incl. WAL)")
+            from core.engine.store_guard import default_audit_path, find_conflict_copies
+            copies = find_conflict_copies(db_path, default_audit_path())
+            if copies:
+                from core.engine.store_guard import conflict_message
+                add("fail", "store_conflicts", conflict_message(copies))
+            else:
+                add("ok", "store_conflicts", "no Syncthing conflict copies beside the store")
         elif provider == "postgresql":
             from core.adapters import postgres_store
             with postgres_store.connect(url) as conn:
                 with conn.cursor() as cur:
-                    cur.execute("SELECT 1")
-                    cur.fetchone()
+                    cur.execute("SELECT pg_database_size(current_database())")
+                    size = cur.fetchone()[0]
             add("ok", "database_backend", "postgresql reachable")
+            add("ok", "database_size", f"{size / 1_048_576:.1f} MiB ({size} bytes)")
         else:
             add("warn", "database_backend", f"Unknown provider '{provider}'")
     except Exception as exc:
@@ -1066,6 +1124,17 @@ def resume(project_id: str, show_prompt: bool):
     click.echo(f"  phase     : {phase}")
     click.echo(f"  pending   : {len(pending_handoffs)}")
 
+    stale_lines = _stale_block_lines(state)
+    if stale_lines:
+        click.echo("\n" + "\n".join(stale_lines))
+
+    from core.engine.close_preflight import STALE_QUESTION_DAYS, stale_open_questions
+    old_questions = stale_open_questions(state)
+    if old_questions:
+        click.echo(f"\nOpen questions older than {STALE_QUESTION_DAYS} days ({len(old_questions)}):")
+        for q in old_questions:
+            click.echo(f"  [{q['id']}] {q['age_days']}d  {q['question'][:90]}")
+
     if pending_handoffs:
         click.echo("\nPending handoffs:")
         for h in pending_handoffs:
@@ -1204,6 +1273,24 @@ def status(project_id: str):
     if calls > 0:
         click.echo(f"Agent calls      : {calls}")
     click.echo(f"Tokens (total)   : {total_tok:,}")
+    if usage.get("cached_input_tokens") or usage.get("cache_creation_input_tokens"):
+        click.echo(
+            f"Uncached input   : {usage.get('derived_uncached_input_tokens', 0):,} (derived)"
+        )
+    from core.engine.lifecycle_guard import cadence_overdue, format_cadence_line
+
+    for line in format_cadence_line(cadence_overdue(state)):
+        click.echo(line)
+    from core.engine.task_board import format_unit_table, load_units
+
+    unit_lines = format_unit_table(
+        load_units(_resolve_project_dir(project_id) / "execution" / "task_board.yaml")
+    )
+    if unit_lines:
+        click.echo("\nUnits:\n" + "\n".join(unit_lines))
+    stale_lines = _stale_block_lines(state)
+    if stale_lines:
+        click.echo("\n" + "\n".join(stale_lines))
     if pending_handoffs:
         click.echo("\nPending handoffs:")
         for h in pending_handoffs:
@@ -1230,8 +1317,15 @@ def status(project_id: str):
     default=False,
     help="Include explicit plan/board ID-alignment candidates; never writes.",
 )
-def consistency(project_id: str, repair_preview: bool):
-    """Check canonical stores and semantic plan/board identifier drift."""
+@click.option(
+    "--json", "as_json", is_flag=True, default=False,
+    help="Print the full report as one JSON line instead of the summary.",
+)
+def consistency(project_id: str, repair_preview: bool, as_json: bool):
+    """Check canonical stores and semantic plan/board identifier drift.
+
+    Exits 1 when a finding is above low severity; low advisories are printed only.
+    """
     _require_project(project_id)
     from core.engine.consistency_check import check_project
 
@@ -1243,26 +1337,123 @@ def consistency(project_id: str, repair_preview: bool):
     }
     if repair_preview:
         payload["repair_preview"] = report.repair_preview
-    click.echo(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    # Low-severity findings are advisories: printed, but they do not fail the gate.
+    blocking = [f for f in report.findings if f.get("severity") != "low"]
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    else:
+        click.echo(f"{project_id}: {'NOT OK' if blocking else 'ok'}, "
+                   f"{len(report.findings)} finding(s)")
+        for finding in report.findings:
+            label = finding.get("direction") or finding.get("check") or "finding"
+            ids = finding.get("ids") or finding.get("phases") or []
+            suffix = f" {', '.join(map(str, ids[:5]))}" if ids else ""
+            click.echo(f"  [{finding.get('severity', '?')}] {label}{suffix}: "
+                       f"{finding.get('detail', '')}")
+        if report.findings:
+            click.echo("Run with --json for the full report.")
+    if blocking:
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# mas decide
+# ---------------------------------------------------------------------------
+
+@main.command("decide")
+@click.argument("project_id")
+@click.option("--value", required=True, help="The decision, stated once.")
+@click.option("--rationale", required=True, help="Why this was chosen.")
+@click.option("--alternative", "alternatives", multiple=True,
+              help="An option considered and not chosen. Repeat for several.")
+@click.option("--related-to", "related", multiple=True,
+              help="A decision or proposal this one follows from. Repeat for several.")
+@click.option("--id", "decision_id", default=None,
+              help="Decision id; default is the next numeric id over both stores.")
+def decide(project_id: str, value: str, rationale: str, alternatives: tuple,
+           related: tuple, decision_id: str | None):
+    """Record a decision in shared state and decisions/decision_log.yaml together."""
+    _require_project(project_id)
+    from core.engine.shared_state_manager import SharedStateManager
+
+    entry, result = SharedStateManager(project_id).record_decision(
+        value, rationale, list(alternatives), list(related), decision_id=decision_id
+    )
+    if not result:
+        click.echo(f"[error] decision not recorded: {result.reason}", err=True)
+        sys.exit(1)
+    click.echo(f"[ok] decision {entry['decision_id']} recorded in both stores")
+    if result.guidance:
+        click.echo(f"[warn] {result.guidance}", err=True)
+
+
+# ---------------------------------------------------------------------------
+# mas check-dispatch
+# ---------------------------------------------------------------------------
+
+@main.command("check-dispatch")
+@click.option("--agent-type", required=True,
+              help="Surface agent-type string; hyphen and underscore roster names both map.")
+@click.option("--prompt", default="", help="Launch prompt text; '-' reads stdin.")
+@click.option("--cwd", default=None, help="Working directory of the launch (default: current).")
+@click.option("--surface", default="cli", help="Surface name used in the suggested command.")
+@click.option("--json", "as_json", is_flag=True, help="Emit the decision as JSON.")
+def check_dispatch_cmd(agent_type: str, prompt: str, cwd: str | None, surface: str, as_json: bool):
+    """Decide whether launching a roster agent carries an engine dispatch.
+
+    Exits 2 on a block so a surface's pre-launch hook can refuse the launch."""
+    import dataclasses
+
+    from core.engine.dispatch_guard import check_dispatch
+
+    if prompt == "-":
+        prompt = sys.stdin.read()
+    decision = check_dispatch(agent_type, prompt, cwd or os.getcwd(), os.environ, surface=surface)
+    if as_json:
+        click.echo(json.dumps(dataclasses.asdict(decision)))
+    else:
+        click.echo(f"[{decision.verdict}] {decision.reason}")
+    if decision.verdict == "block":
+        sys.exit(2)
 
 
 # ---------------------------------------------------------------------------
 # mas state
 # ---------------------------------------------------------------------------
 
-@main.command()
+class _StateGroup(click.Group):
+    """`mas state import ...` is a subcommand; any other first word is a project id.
+
+    Keeps `mas state <project> <path>` working as the read command.
+    """
+
+    def resolve_command(self, ctx, args):
+        if args and args[0] not in self.commands:
+            args = ["read", *args]
+        return super().resolve_command(ctx, args)
+
+
+@main.group(cls=_StateGroup)
+def state():
+    """Read shared state, or import YAML state into SQL authority.
+
+    Example: mas state proj-YYYYMMDD-NNN project_definition.project_goal
+             mas state import --from-yaml --all --dry-run
+    """
+
+
+@state.command("read")
 @click.argument("project_id")
 @click.argument("path")
-def state(project_id: str, path: str):
+def state_read(project_id: str, path: str):
     """Read a value from shared state using dot-notation path.
 
     Example: mas state proj-YYYYMMDD-NNN project_definition.project_goal
     """
     _require_project(project_id)
-    from core.engine.shared_state_manager import SharedStateManager
+    from core.engine import readers
 
-    sm = SharedStateManager(project_id)
-    value = sm.read(path)
+    value = readers.state(project_id, [path])[path]
 
     if value is None:
         click.echo(f"[none] {path} not set")
@@ -1271,24 +1462,130 @@ def state(project_id: str, path: str):
                               allow_unicode=True).strip())
 
 
+@state.command("import")
+@click.argument("project_id", required=False, default=None)
+@click.option("--from-yaml", "from_yaml", is_flag=True, default=False,
+              help="Required: import shared_state.yaml and the decision file into SQL.")
+@click.option("--all", "all_projects", is_flag=True, default=False,
+              help="Import every project with a shared_state.yaml.")
+@click.option("--dry-run", is_flag=True, default=False,
+              help="Report what would be imported without writing.")
+@click.option("--backup-dir", default=None, type=click.Path(file_okay=False),
+              help="Where the pre-import online backup goes (default: beside the database).")
+def state_import(project_id: str | None, from_yaml: bool, all_projects: bool,
+                 dry_run: bool, backup_dir: str | None):
+    """Import a project's YAML state into SQL authority (idempotent).
+
+    Takes an online backup first, then makes the SQL row authoritative and
+    renders the YAML from it. A second import adds nothing.
+
+    Example: mas state import --from-yaml proj-YYYYMMDD-NNN
+             mas state import --from-yaml --all --dry-run
+    """
+    if not from_yaml:
+        click.echo("[error] Pass --from-yaml: it is the only import source.", err=True)
+        sys.exit(1)
+    if bool(project_id) == all_projects:
+        click.echo("[error] Give either a PROJECT_ID or --all.", err=True)
+        sys.exit(1)
+    from core.engine.state_import import format_report, import_projects
+    from core.engine.store_guard import StoreConflictError
+
+    try:
+        report = import_projects(
+            _get_projects_dir(), project_id=project_id, dry_run=dry_run,
+            backup_dir=Path(backup_dir) if backup_dir else None)
+    except (ValueError, StoreConflictError) as exc:
+        click.echo(f"[error] {exc}", err=True)
+        sys.exit(1)
+    click.echo(format_report(report))
+    if report["errors"]:
+        sys.exit(1)
+
+
+@main.group()
+def project():
+    """Move a project's ownership between machines (one SQLite database per machine)."""
+
+
+@project.command("handover")
+@click.argument("project_id")
+def project_handover(project_id: str):
+    """Release this machine's ownership and write handover/handover.json (idempotent).
+
+    Run on the owner machine; let Syncthing deliver the project folder, then run
+    `mas project import <id>` on the receiving machine.
+    """
+    from core.engine.project_handover import HandoverError, OwnerMachineError, format_report, handover
+    from core.engine.store_guard import StoreConflictError
+
+    try:
+        click.echo(format_report(handover(project_id, _get_projects_dir())))
+    except (ValueError, HandoverError, OwnerMachineError, StoreConflictError) as exc:
+        click.echo(f"[error] {exc}", err=True)
+        sys.exit(1)
+
+
+@project.command("import")
+@click.argument("project_id")
+def project_import(project_id: str):
+    """Take ownership from handover/handover.json: events, state and render in one commit.
+
+    Idempotent: a second run adds nothing.
+    """
+    from core.engine.project_handover import HandoverError, format_report, import_handover
+    from core.engine.store_guard import StoreConflictError
+
+    try:
+        click.echo(format_report(import_handover(project_id, _get_projects_dir())))
+    except (ValueError, HandoverError, StoreConflictError) as exc:
+        click.echo(f"[error] {exc}", err=True)
+        sys.exit(1)
+
+
+@main.command("projects")
+def projects_list():
+    """List known project ids.
+
+    Example: mas projects
+    """
+    from core.utils.config import iter_project_dirs
+
+    for path in sorted(iter_project_dirs(projects_root=_get_projects_dir()), key=lambda p: p.name):
+        click.echo(path.name)
+
+
 # ---------------------------------------------------------------------------
 # mas pending
 # ---------------------------------------------------------------------------
 
 @main.command()
 @click.argument("project_id")
-def pending(project_id: str):
+@click.option("--expire-older-than", "expire_days", type=click.IntRange(min=1), default=None,
+              help="Set status expired, with a reason, on pending handoffs at least "
+                   "this many days old. Prints each one; accepted and completed "
+                   "handoffs are never touched.")
+def pending(project_id: str, expire_days: int | None):
     """List all pending handoffs for a project.
 
     Example: mas pending proj-YYYYMMDD-NNN
     """
     _require_project(project_id)
     from core.engine.handoff_engine import HandoffEngine
+    from core.engine.lifecycle_guard import select_expirable_handoffs
     from core.engine.shared_state_manager import SharedStateManager
 
     sm = SharedStateManager(project_id)
     engine = HandoffEngine()
-    pending_list = engine.get_pending(sm)
+    if expire_days is not None:
+        reason = f"expired by operator: pending {expire_days}+ days with no answering handoff"
+        for h in select_expirable_handoffs(engine.get_all(sm), expire_days):
+            hid = h.get("handoff_id") or h.get("id")
+            if engine.expire(sm, hid, reason):
+                click.echo(f"[expired] {hid} to {h.get('to_agent') or h.get('to')}: {reason}")
+    from core.engine import readers
+
+    pending_list = readers.handoffs(project_id, status="pending")
 
     if not pending_list:
         click.echo("[ok] No pending handoffs.")
@@ -1440,23 +1737,73 @@ def _render_project_summary(state: dict, project_id: str, closed_at: str) -> str
 
 @main.command()
 @click.argument("project_id")
-def close(project_id: str):
+@click.option("--preflight-only", is_flag=True, default=False,
+              help="Report what blocks the close and exit; writes nothing.")
+@click.option("--force", is_flag=True, default=False,
+              help="Close past the preflight findings; needs --decision.")
+@click.option("--decision", "decision_id", default=None,
+              help="Decision id that authorises --force; recorded as a close_forced event.")
+def close(project_id: str, preflight_only: bool, force: bool, decision_id: str | None):
     """Finalize a project and sync its provider-neutral memory summary.
+
+    The preflight (pending handoffs, old open questions, released units without
+    an approvals row, memory_routing.yaml, repair debt) must be clear, or
+    --force --decision <id> records why it was not.
 
     Example: mas close proj-YYYYMMDD-NNN-mas-run-fixes-db-consolidation
     """
-    _require_project(project_id)
+    if force and not decision_id:
+        raise click.UsageError("--force needs --decision <decision id>")
+    project_dir = _require_project(project_id)
+    from core.engine.close_preflight import has_decision, run_preflight
     from core.engine.shared_state_manager import SharedStateManager
 
     sm = SharedStateManager(project_id)
     state = sm.load()
+    if not preflight_only:
+        from core.engine.project_handover import OwnerMachineError, assert_owner, delivered_state
+        try:
+            assert_owner(project_id, delivered_state(sm, state))
+        except OwnerMachineError as exc:
+            click.echo(f"[error] {exc}", err=True)
+            sys.exit(1)
 
     current_phase = state.get("core_identity", {}).get("current_phase", "")
     current_status = state.get("core_identity", {}).get("status", "active")
 
-    if _pending_handoffs_from_state(state):
-        click.echo("[error] Cannot close project with pending handoffs.", err=True)
+    findings = []
+    if preflight_only or current_status != "closed":
+        findings = run_preflight(project_id, state, project_dir, Path(_get_projects_dir()))
+    blocking = [f for f in findings if f.blocking]
+    if preflight_only:
+        for f in findings:
+            click.echo(f"[{'blocks' if f.blocking else 'warn'}] {f.condition}: {f.detail}. {f.hint}")
+        click.echo("[ok] Preflight clear." if not findings else
+                   f"{len(blocking)} blocking finding(s), {len(findings) - len(blocking)} warning(s).")
+        sys.exit(1 if blocking else 0)
+    forced = bool(force and blocking)
+    if force and not has_decision(state, decision_id):
+        click.echo(f"[error] --decision {decision_id} is not in the decision log.", err=True)
         sys.exit(1)
+    for f in findings:
+        if not f.blocking:
+            click.echo(f"[warn] Before close: {f.detail}. {f.hint}", err=True)
+    if blocking and not forced:
+        for f in blocking:
+            click.echo(f"[error] Cannot close project with {f.detail}. {f.hint}", err=True)
+        click.echo("Close past these with --force --decision <decision id>.", err=True)
+        sys.exit(1)
+    if forced:
+        from core.engine.event_recorder import EventRecorder
+        EventRecorder().record_simple(
+            project_id=project_id, actor="master_orchestrator", action_type="close_forced",
+            intent=f"Close forced past the preflight under {decision_id}",
+            phase=current_phase,
+            payload={"decision_id": decision_id,
+                     "findings": [{"condition": f.condition, "detail": f.detail}
+                                  for f in blocking]},
+        )
+        click.echo(f"[warn] Closing past {len(blocking)} finding(s) under {decision_id}.", err=True)
 
     if current_status != "closed":
         try:
@@ -1475,17 +1822,24 @@ def close(project_id: str):
         except Exception as exc:
             click.echo(f"[warn] Pre-close trace check failed: {exc}", err=True)
 
+    departed = False
     if current_status == "closed":
         click.echo("[info] Project is already closed — ensuring final artifacts and cleanup.")
     else:
+        departed = current_phase not in ("closed", "")
         sm.snapshot(current_phase or "pre-close")
-        sm.write("master_orchestrator", "core_identity", "status", "closed")
+        closed = sm.write("master_orchestrator", "core_identity", "status", "closed")
+        if not closed:
+            click.echo(f"[error] {closed.guidance or closed.reason}", err=True)
+            sys.exit(1)
         if current_phase not in ("closed", ""):
             sm.write("master_orchestrator", "core_identity", "current_phase", "closed")
             sm.system_append("workflow", "completed_phases", current_phase)
         click.echo("[ok] Project closed.")
 
     # Reload state after writes and preserve final human/readable artifacts.
+    from core.engine.shared_state_manager import dump_yaml
+
     state = sm.load()
     closed_at = datetime.now(timezone.utc).isoformat()
     try:
@@ -1498,7 +1852,7 @@ def close(project_id: str):
     if retention.get("write_final_state_copy", True):
         final_state_path = sm.project_dir / "final_shared_state.yaml"
         with final_state_path.open("w", encoding="utf-8") as f:
-            yaml.dump(state, f, default_flow_style=False,
+            dump_yaml(state, f, default_flow_style=False,
                       allow_unicode=True, sort_keys=False)
         click.echo(f"[ok] Final state written: {final_state_path}")
 
@@ -1561,8 +1915,11 @@ def close(project_id: str):
         guard_result = LifecycleGuard().check_close(sm.project_dir, state)
         for warning in guard_result.warnings:
             click.echo(f"[warn] {warning.get('invariant')}: {warning.get('detail', '')}", err=True)
-        if guard_result.blocked:
-            for violation in guard_result.violations:
+        # A forced close already carries its decision past the pending-handoff finding.
+        violations = [v for v in guard_result.violations
+                      if not (forced and v.get("invariant") == "no-close-with-open-handoffs")]
+        if violations:
+            for violation in violations:
                 click.echo(f"[error] {violation.get('invariant')}: {violation}", err=True)
             sys.exit(1)
     except SystemExit:
@@ -1609,6 +1966,7 @@ def close(project_id: str):
             action_type="phase_transition",
             intent="Project transitioned to closed status",
             phase="closed",
+            payload={"from_phase": current_phase} if departed else {},
         )
     except Exception as exc:
         click.echo(f"[warn] Post-close event recording failed: {exc}", err=True)
@@ -1619,6 +1977,31 @@ def close(project_id: str):
         click.echo("[ok] DB registry re-seeded.")
     except Exception as exc:
         logger.debug("registry re-seed failed (best-effort; close not blocked): %s", exc)
+
+
+@main.command("handoff-complete")
+@click.argument("project_id")
+@click.argument("handoff_id")
+@click.option("--by-handoff", default="", help="Id of the handoff that answered it.")
+@click.option("--decision", default="", help="Id of the decision that disposes of it.")
+@click.option("--reason", required=True, help="Why the handoff is complete.")
+def handoff_complete(project_id: str, handoff_id: str, by_handoff: str, decision: str,
+                     reason: str):
+    """Complete a pending handoff with a link and a reason.
+
+    Never touches an accepted or completed handoff; with a ledger id that
+    appears twice, only the pending record changes.
+
+    Example: mas handoff-complete proj-x ho-proj-x-002 --by-handoff ho-proj-x-005 --reason "answered"
+    """
+    _require_project(project_id)
+    from core.engine.close_preflight import complete_handoff
+    from core.engine.shared_state_manager import SharedStateManager
+
+    try:
+        click.echo(f"[completed] {complete_handoff(SharedStateManager(project_id), handoff_id, reason, by_handoff, decision)}")
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1784,29 +2167,113 @@ def roster(filter_status: str):
 def events(project_id: str, limit: int, action_type: str | None):
     """Show recent agent events for a project.
 
+    Prints the numeric id, the action UUID and, where the event carries one, the
+    dispatch id; `mas explain` accepts either id.
+
     Example: mas events proj-YYYYMMDD-NNN
              mas events proj-YYYYMMDD-NNN --action-type handoff_created --limit 5
     """
     _require_project(project_id)
-    from core.db import query_project_history
+    from core.engine import readers
 
-    rows = query_project_history(project_id, limit=limit)
-    if action_type:
-        rows = [e for e in rows if e.get("action_type") == action_type]
+    rows = readers.events(project_id, action_type=action_type, limit=limit)
 
     if not rows:
         click.echo("[ok] No events found.")
         return
 
     click.echo(f"\nEvents — {project_id}  ({len(rows)} shown)")
-    click.echo(f"{'Timestamp':<20} {'Actor':<25} {'Action Type':<30} Intent")
-    click.echo("-" * 100)
+    click.echo(f"{'Id':<7} {'Action UUID':<36} {'Dispatch':<9} {'Timestamp':<20} "
+               f"{'Actor':<25} {'Action Type':<30} Intent")
+    click.echo("-" * 150)
     for e in rows:
         ts = str(e.get("timestamp") or e.get("created_at") or "—")[:19]
         actor = str(e.get("agent_id") or "—")[:24]
         atype = str(e.get("action_type") or "—")[:29]
         intent = str(e.get("intent") or "")[:50]
-        click.echo(f"{ts:<20} {actor:<25} {atype:<30} {intent}")
+        dispatch = str(e.get("dispatch_id") or "—")[:8]
+        click.echo(f"{e.get('id', '—'):<7} {e.get('action_id') or '—':<36} {dispatch:<9} "
+                   f"{ts:<20} {actor:<25} {atype:<30} {intent}")
+
+
+# ---------------------------------------------------------------------------
+# mas dispatches, mas decisions
+# ---------------------------------------------------------------------------
+
+@main.command("flag-evidence")
+@click.argument("project_id")
+@click.option("--agent", default="master_orchestrator", show_default=True,
+              help="Agent whose probation flag the checks speak to.")
+def flag_evidence(project_id: str, agent: str):
+    """Run the five checks that withdraw or keep an agent probation flag.
+
+    Read-only. Exit 1 when any check fails, so a flag is withdrawn on data, never on
+    the agent's own argument (prop-007).
+    """
+    project_dir = _require_project(project_id)
+    from core.engine import readers
+    from core.engine.flag_evidence import format_checks, run_flag_evidence
+
+    try:
+        state = readers.state(project_id)
+    except LookupError as exc:
+        click.echo(f"[error] {exc}", err=True)
+        sys.exit(1)
+    checks = run_flag_evidence(state, project_dir, agent)
+    click.echo(format_checks(checks))
+    sys.exit(0 if all(c.passed for c in checks) else 1)
+
+
+@main.command()
+@click.argument("project_id")
+@click.option("--agent", default=None, help="Only dispatches served to this agent.")
+@click.option("--since", default=None, metavar="ISO_TIME",
+              help="Only dispatches at or after this time (e.g. 2026-11-24).")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Print full records as JSON.")
+def dispatches(project_id: str, agent: str | None, since: str | None, as_json: bool):
+    """List a project's dispatches: id, agent, phase, time, route, receipt, handoffs.
+
+    Read-only. `mas log-tokens --dispatch-id` takes the id (or its first 8 characters).
+
+    Example: mas dispatches proj-YYYYMMDD-NNN --agent integration_engineer
+    """
+    _require_project(project_id)
+    from core.engine import readers
+
+    rows = readers.dispatches(project_id, agent=agent, since=since)
+    if as_json:
+        click.echo(json.dumps(rows, indent=2, default=str))
+        return
+    if not rows:
+        click.echo("[ok] No dispatches found.")
+        return
+    click.echo(f"\nDispatches — {project_id}  ({len(rows)} shown)")
+    click.echo(f"{'Dispatch':<9} {'Agent':<25} {'Phase':<12} {'Timestamp':<20} "
+               f"{'Route':<34} {'Receipt':<18} Handoff (served -> answered by)")
+    click.echo("-" * 150)
+    for d in rows:
+        route = f"{d['route'].get('provider') or '—'}/{d['route'].get('model') or '—'}"
+        receipt = (d["receipt"] or {}).get("status") or "none"
+        pair = f"{d['served_handoff_id'] or '—'} -> {d['handoff_id'] or '—'}"
+        click.echo(f"{d['dispatch_id'][:8]:<9} {str(d['agent_id'])[:24]:<25} "
+                   f"{str(d['phase'] or '—'):<12} {str(d['timestamp'])[:19]:<20} "
+                   f"{route[:33]:<34} {receipt:<18} {pair}")
+
+
+@main.command()
+@click.argument("project_id")
+@click.option("--filter", "text", default=None, metavar="TEXT",
+              help="Only decisions containing this text (case-insensitive).")
+def decisions(project_id: str, text: str | None):
+    """Print a project's decision log (read-only).
+
+    Example: mas decisions proj-YYYYMMDD-NNN --filter d-016
+    """
+    _require_project(project_id)
+    from core.engine import readers
+
+    click.echo(yaml.dump(readers.decisions(project_id, text), default_flow_style=False,
+                         allow_unicode=True, sort_keys=False).rstrip())
 
 
 # ---------------------------------------------------------------------------
@@ -1844,7 +2311,11 @@ def tokens(project_id: str):
     if cached or cache_write or billable:
         click.echo(f"  Cached input     : {cached:,}")
         click.echo(f"  Cache creation   : {cache_write:,}")
-        click.echo(f"  Billable input   : {billable:,}")
+        click.echo(f"  Billable input   : {billable:,} (as reported)")
+        click.echo(
+            f"  Uncached input   : {usage.get('derived_uncached_input_tokens', 0):,} "
+            "(derived: prompt - cached - cache creation)"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1866,9 +2337,13 @@ def tokens(project_id: str):
 @click.option("--estimate-file", type=click.Path(exists=True), default=None,
               help="Estimate prompt tokens from a text/prompt file (heuristic count).")
 @click.option("--note", default="", help="Optional note for the log entry.")
+@click.option("--dispatch-id", default=None, metavar="ID",
+              help="Dispatch the tokens belong to (full id or first 8 characters; "
+                   "see `mas dispatches`).")
 def log_tokens(project_id: str, agent: str, prompt_tokens: int,
                completion_tokens: int, cached_input: int, cache_write: int,
-               billable_input: int, estimate_file: str | None, note: str):
+               billable_input: int, estimate_file: str | None, note: str,
+               dispatch_id: str | None):
     """Record manual-mode (Claude Code) token usage so it isn't counted as zero.
 
     Manual mode burns real tokens the engine never auto-records (it only tracks tokens
@@ -1890,7 +2365,23 @@ def log_tokens(project_id: str, agent: str, prompt_tokens: int,
         click.echo("[error] Provide --prompt/--completion counts or --estimate-file.", err=True)
         sys.exit(1)
 
-    record_manual_tokens(
+    if dispatch_id:
+        from core.engine import readers
+
+        wanted = dispatch_id.strip().lower()
+        known = [d for d in readers.dispatches(project_id)
+                 if wanted and d["dispatch_id"].lower().startswith(wanted)]
+        if len(known) != 1:
+            click.echo(f"[error] --dispatch-id '{dispatch_id}' matches "
+                       f"{len(known)} dispatch(es) in {project_id}; see `mas dispatches`.",
+                       err=True)
+            sys.exit(1)
+        dispatch_id = known[0]["dispatch_id"]
+
+    from time import perf_counter
+
+    started = perf_counter()
+    action_id = record_manual_tokens(
         project_id,
         agent,
         prompt_tokens,
@@ -1903,6 +2394,15 @@ def log_tokens(project_id: str, agent: str, prompt_tokens: int,
         cache_creation_input_tokens=cache_write,
         billable_input_tokens=billable_input,
     )
+    if dispatch_id:
+        from core.utils.log_helpers import tag_event_dispatch
+
+        tag_event_dispatch(action_id, dispatch_id)
+    from core.engine.observability import sample_call
+
+    sample_call("log_tokens.manual", project_id=project_id, actor=agent, started=started,
+                details={"dispatch_id": dispatch_id, "prompt_tokens": prompt_tokens,
+                         "completion_tokens": completion_tokens})
     total = prompt_tokens + completion_tokens
     click.echo(f"[ok] Logged {total:,} manual tokens "
                f"(prompt={prompt_tokens:,}, completion={completion_tokens:,}) to {project_id}.")
@@ -2025,35 +2525,69 @@ def reorg(do_apply: bool):
 @click.option("--dry-run", is_flag=True, default=False,
               help="Show what would be synced without writing.")
 def sync(project_id: str | None, dry_run: bool):
-    """Reconcile manual-mode project state into agent_events (cross-project queryable).
+    """Repair drift between project state and the queryable stores.
 
-    Claude Code manual mode logs state/decisions/phases to the flat audit.log, not the
-    queryable DB. This synthesizes the missing canonical events from each project's
-    shared_state.yaml so manual projects appear in `mas rollup` / `mas events`.
-    Idempotent — re-running never double-counts.
+    Two repairs, both idempotent. (1) Missing canonical events (project, phase,
+    decision, close) are added to agent_events from the project's state, so
+    manual projects appear in `mas rollup` / `mas events`. (2) For a migrated
+    project whose rendered files were hand edited, shared_state.yaml and the
+    decision file are re-rendered from SQL; the edited files are kept as
+    `*.hand-edit-<time>` copies.
 
-    Example: mas sync                 # reconcile all projects
+    Example: mas sync                 # repair all projects
              mas sync --dry-run        # preview
-             mas sync proj-2026... # reconcile one project
+             mas sync proj-2026... # repair one project
     """
-    from core.engine.state_reconciler import reconcile_all, reconcile_project
+    from core.engine.state_reconciler import (
+        active_db_path, foreign_owner, reconcile_all, reconcile_project, render_drift,
+        repair_render,
+    )
+    from core.engine.project_handover import delivered_state
     from core.engine.shared_state_manager import SharedStateManager
+
+    projects_dir = Path(_get_projects_dir())
+
+    def repair_drift(pid: str) -> str | None:
+        reason = render_drift(pid, projects_dir)
+        if not reason:
+            return None
+        if dry_run:
+            return f"would re-render the files from SQL ({reason})"
+        kept = ", ".join(p.name for p in repair_render(pid, projects_dir))
+        return f"re-rendered the files from SQL, hand edit kept as {kept}"
 
     if project_id:
         _require_project(project_id)
-        state = SharedStateManager(project_id).load()
-        res = reconcile_project(project_id, state, dry_run=dry_run)
-        verb = "would add" if dry_run else "added"
-        click.echo(f"[ok] {project_id}: {verb} {res.get('added', 0)} event(s) "
-                   f"{res.get('kinds', res.get('skipped',''))}")
+        sm = SharedStateManager(project_id)
+        state = sm.load()
+        owner = foreign_owner(delivered_state(sm, state))
+        if owner:
+            click.echo(f"[skip] {project_id}: owned by machine '{owner}'; run `mas sync` there.")
+            return
+        res = reconcile_project(project_id, state, db_path=active_db_path(),
+                                 dry_run=dry_run)
+        added = res.get("added", 0)
+        verb = "would repair" if dry_run else "repaired"
+        if added:
+            click.echo(f"[ok] {project_id}: {verb}: {'would add' if dry_run else 'added'} "
+                       f"{added} missing event(s) {res.get('kinds', [])}")
+        drift = repair_drift(project_id)
+        if drift:
+            click.echo(f"[ok] {project_id}: {verb}: {drift}")
+        if not added and not drift:
+            click.echo(f"[ok] {project_id}: nothing to repair (0 missing events, "
+                       "rendered files match)")
         return
 
-    summary = reconcile_all(dry_run=dry_run)
-    verb = "Would sync" if dry_run else "Synced"
-    click.echo(f"\n{verb}: {summary['events_added']} event(s) across "
+    summary = reconcile_all(db_path=active_db_path(), dry_run=dry_run)
+    verb = "Would repair" if dry_run else "Repaired"
+    click.echo(f"\n{verb}: {summary['events_added']} missing event(s) across "
                f"{summary['projects_updated']}/{summary['projects_scanned']} project(s)")
     for d in summary["details"]:
         click.echo(f"  {d['project_id']:<48} +{d['added']} {d.get('kinds', [])}")
+    from core.engine.state_import import authority_status
+    for pid in authority_status(projects_dir)["drifted"]:
+        click.echo(f"  {pid:<48} {repair_drift(pid)}")
 
 
 # ---------------------------------------------------------------------------
@@ -2066,19 +2600,20 @@ def sync(project_id: str | None, dry_run: bool):
 @click.option("--last", "show_last", is_flag=True, default=False,
               help="Explain the most recent event for the project.")
 def explain(project_id: str, action_id: str | None, show_last: bool):
-    """Show full detail for a single agent event by action_id.
+    """Show full detail for a single agent event by numeric id or action UUID.
 
-    Example: mas explain proj-YYYYMMDD-NNN abc123def456
+    `mas events` prints both. Example: mas explain proj-YYYYMMDD-NNN 39638
+             mas explain proj-YYYYMMDD-NNN abc123def456
              mas explain proj-YYYYMMDD-NNN --last
     """
     _require_project(project_id)
-    from core.db import query_by_action_id, query_project_history
+    from core.engine import readers
 
     if show_last or not action_id:
-        rows = query_project_history(project_id, limit=1)
-        event = rows[-1] if rows else None
+        rows = readers.events(project_id, limit=1)
     else:
-        event = query_by_action_id(action_id)
+        rows = readers.events(project_id, event_id=action_id)
+    event = rows[-1] if rows else None
     if not event:
         click.echo(f"[error] Event '{action_id or 'last'}' not found.", err=True)
         sys.exit(1)
@@ -2915,6 +3450,13 @@ def run(
     multiple=True,
     help="Model excluded by the active client/plan; repeat as needed.",
 )
+@click.option(
+    "--handoff-id",
+    "handoff_id",
+    default=None,
+    help="Pending handoff this dispatch serves (default: the oldest pending one "
+         "addressed to the agent). Ingesting against the dispatch completes it.",
+)
 def prompt(
     project_id: str,
     agent_id: str | None,
@@ -2929,6 +3471,7 @@ def prompt(
     provider_catalog: str | None,
     available_models: tuple[str, ...],
     excluded_models: tuple[str, ...],
+    handoff_id: str | None,
 ):
     """Assemble and print the next agent's prompt for manual/provider-neutral mode.
 
@@ -2995,6 +3538,7 @@ def prompt(
         project_id,
         selection,
         prompt_metadata=prompt_metadata,
+        served_handoff_id=_serving_handoff(project_id, agent_id, handoff_id),
     )
     if as_json:
         envelope = build_manual_envelope(
@@ -3047,6 +3591,11 @@ def prompt(
               help="Provider/client-reported cache-creation input tokens.")
 @click.option("--billable-input", type=click.IntRange(min=0), default=None,
               help="Provider/client-reported billable input tokens.")
+@click.option("--confirm-large", is_flag=True, default=False,
+              help="Accept a reported prompt count above the configured bound "
+                   "that carries no cached split (needs --note).")
+@click.option("--note", default="",
+              help="Why a large prompt count is genuine (with --confirm-large).")
 @click.option(
     "--verification-source",
     type=click.Choice(["client", "provider", "operator"]),
@@ -3070,6 +3619,8 @@ def ingest(
     cached_input: int | None,
     cache_write: int | None,
     billable_input: int | None,
+    confirm_large: bool,
+    note: str,
     verification_source: str,
 ):
     """Ingest an LLM response (from ANY provider) and apply it to governed state.
@@ -3129,6 +3680,8 @@ def ingest(
             raw,
             agent_id,
             dispatch_receipt=receipt,
+            confirm_large=confirm_large,
+            note=note,
         )
     except Exception as exc:
         click.echo(f"[error] could not record handoff: {exc}", err=True)
@@ -3167,6 +3720,8 @@ def ingest(
             f"  {token_label}: prompt={res.prompt_tokens:,} "
             f"completion={res.completion_tokens:,} total={res.total_tokens:,}"
         )
+    for warning in res.warnings:
+        click.echo(f"[warn] {warning}")
 
     if res.action == "advance_phase":
         click.echo(f"  phase advanced: {res.phase_before} -> {res.phase_after}")
@@ -3221,6 +3776,7 @@ def ingest(
         project_id,
         selection,
         prompt_metadata=prompt_metadata,
+        served_handoff_id=_serving_handoff(project_id, nxt),
     )
     _emit_prompt(
         project_id,
