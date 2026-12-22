@@ -18,8 +18,10 @@ Usage as CLI:
 
 from __future__ import annotations
 
+import re
 import sys
 import argparse
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -33,6 +35,14 @@ except ImportError:
 
 from core.paths import mas_root
 ROOT = mas_root()   # mas/
+
+logger = logging.getLogger(__name__)
+
+NOTES_START = "<!-- session-notes:start -->"
+NOTES_END = "<!-- session-notes:end -->"
+# The notes heading and its explanation as the generator writes them, before the start marker.
+_NOTES_HEAD = re.compile(
+    r"## Session Notes\r?\n\r?\n_Kept as written when this file is regenerated\._\r?\n\r?\n")
 
 
 def _fmt_ts(ts: str | None) -> str:
@@ -66,10 +76,63 @@ class CheckpointWriter:
     def write(self) -> Path:
         """Generate or overwrite CHECKPOINT.md. Returns the path."""
         state = self._load_state()
-        content = self._render(state)
         path = self.project_dir / "CHECKPOINT.md"
-        path.write_text(content, encoding="utf-8")
+        notes = self._existing_notes(path)
+        content = self._render(state) + notes
+        # Bytes, not text: a text write would change the line endings of the notes.
+        path.write_bytes(content.encode("utf-8"))
         return path
+
+    def _existing_notes(self, path: Path) -> str:
+        """The session-notes block of the file on disk, byte for byte, or an empty pair.
+
+        An unreadable file raises, so that the write that follows never replaces it.
+        """
+        if not path.exists():
+            return f"{NOTES_START}\n{NOTES_END}\n"
+        text = path.read_bytes().decode("utf-8")
+        start, typed, eol = self._notes_start(text)
+        if start < 0:
+            return f"{NOTES_START}\n{NOTES_END}\n"
+
+        def block(kept: str) -> str:
+            # Text typed between the explanation and the marker moves inside the block.
+            return NOTES_START + eol + typed + kept[len(NOTES_START):] if typed else kept
+
+        end = text.rfind(NOTES_END, start + len(NOTES_START))
+        if end >= 0:
+            kept = text[start:end + len(NOTES_END)]
+            if text[end + len(NOTES_END):].strip():
+                # Text written below the block stays inside it, behind one more end marker.
+                kept = text[start:].rstrip() + "\n" + NOTES_END
+            return block(kept) + "\n"
+        logger.warning(
+            "CHECKPOINT.md of %s has a session-notes start marker but no end marker; "
+            "everything after the start marker is kept and an end marker is added",
+            self.project_id)
+        kept = text[start:]
+        return block(kept) + ("" if kept.endswith("\n") else "\n") + NOTES_END + "\n"
+
+    @staticmethod
+    def _notes_start(text: str) -> tuple[int, str, str]:
+        """Where the notes start, the text typed above that marker, and its line ending.
+
+        The notes start at the first start marker that follows a generated heading with no other
+        generated heading between them: the generated part may quote the heading (and, as the
+        generator never writes a real marker there, no marker); two real blocks both stay.
+        Without the heading (markers added by hand) the first start marker is used: everything
+        from it on is kept, so no text can be lost to a later quote.
+        """
+        heads = list(_NOTES_HEAD.finditer(text))
+        for index, head in enumerate(heads):
+            marker = text.find(NOTES_START, head.end())
+            if marker < 0:
+                break
+            if index + 1 < len(heads) and heads[index + 1].start() < marker:
+                continue
+            gap = text[head.end():marker]
+            return marker, gap.strip(), "\r\n" if "\r\n" in gap else "\n"
+        return text.find(NOTES_START), "", "\n"
 
     # ------------------------------------------------------------------
     # Rendering
@@ -250,9 +313,15 @@ class CheckpointWriter:
             "",
             "_Source of truth is this project's shared_state.yaml in this repository._",
             "",
+            "## Session Notes",
+            "",
+            "_Kept as written when this file is regenerated._",
+            "",
+            "",
         ]
 
-        return "\n".join(lines)
+        # Text quoted from state must never read as a marker: a new file holds only the real pair.
+        return "\n".join(lines).replace("<!-- session-notes:", "<!-- quoted session-notes:")
 
     # ------------------------------------------------------------------
     # Helpers

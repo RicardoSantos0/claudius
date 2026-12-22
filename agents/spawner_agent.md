@@ -26,7 +26,7 @@ uv run python mas/core/engine/spawn_policy.py history --project-id {project_id}
 
 ### Capability Registry (read-only checks)
 ```bash
-uv run python mas/core/engine/capability_registry.py show --type certs
+uv run python mas/core/engine/capability_registry.py show --agent-id {agent_id}
 ```
 
 ## Spawn Lifecycle

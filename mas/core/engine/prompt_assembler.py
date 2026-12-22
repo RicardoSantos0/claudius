@@ -675,6 +675,96 @@ def _bound_text(text: str, cap: int) -> tuple[str, bool]:
     return shown, True
 
 
+def _project_dir(project_id: str) -> Path:
+    from core.utils.config import resolve_project_dir
+    return resolve_project_dir(project_id, projects_root=ROOT / "projects")
+
+
+def _with_unauthorized_note(block: str, skipped: list) -> str:
+    """Append the skills this agent may not use, as advice for the master."""
+    lines = [f"- `{r.skill}`: {r.reason}" for r in skipped]
+    note = ("Recommended for the master; not authorized for this agent:\n"
+            + "\n".join(lines))
+    if not block:
+        return f"## Recommended Skill Use\n\n{note}"
+    return f"{block.rstrip()}\n\n{note}"
+
+
+UNIT_RULING_CHARS = 200
+UNIT_RULINGS_CAP = 4000
+UNIT_RULINGS_KEY = "injected_unit_rulings"
+
+
+def _board_unit(project_id: str, unit_id: str) -> tuple[list[dict], dict | None]:
+    from core.engine.task_board import load_units
+    units = load_units(_project_dir(project_id) / "execution" / "task_board.yaml")
+    wanted = unit_id.lower()
+    return units, next((u for u in units if str(u.get("unit_id", "")).lower() == wanted), None)
+
+
+def unit_rulings_section(state: dict, unit_id: str, mentions: tuple[str, ...] | list[str] = ()) -> str:
+    """Body of the Unit Rulings section: every decision naming the unit, an alias or a mention.
+
+    Text stops at UNIT_RULING_CHARS per decision and the block at UNIT_RULINGS_CAP; past
+    the cap decisions are listed by id only, so an agent can still cite every one.
+    The block sits after the stable prefix, never in it: rulings differ by unit, and the
+    prefix fingerprint must stay equal across the units of one agent.
+    """
+    from core.engine import readers
+    project_id = state.get("core_identity", {}).get("project_id", "")
+    _units, unit = _board_unit(project_id, unit_id) if project_id else ([], None)
+    aliases = list((unit or {}).get("aliases") or [])
+    terms = list(dict.fromkeys([unit_id, *aliases, *mentions]))
+    log = (state.get("decisions") or {}).get("decision_log") or []
+    rows = readers._rulings_naming(log, terms)
+    head = f"Searched for: {', '.join(terms)}. Newest first."
+    if unit is None:
+        head += f" Unit {unit_id} is not on this project's board."
+    if not rows:
+        return f"{head}\nNo recorded decision names them."
+    lines, used = [], 0
+    for row in rows:
+        text = " ".join(row["value"].split())
+        if len(text) > UNIT_RULING_CHARS:
+            text = text[:UNIT_RULING_CHARS].rstrip() + "..."
+        tail = f" [superseded by {row['superseded_by']}]" if row["superseded_by"] else ""
+        line = f"- {row['decision_id']} ({row['date'] or 'undated'}, {row['source']}): {text}{tail}"
+        if used + len(line) + 1 > UNIT_RULINGS_CAP:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    rest = rows[len(lines):]
+    out = (head + "\nA brief that contradicts one of these goes back to the master; "
+           "it is not followed.\n" + "\n".join(lines))
+    if rest:
+        out += (f"\n- {len(rest)} more, ids only (text: mas decisions): "
+                + ", ".join(str(r["decision_id"]) for r in rest))
+    return out
+
+
+def unit_warnings(state: dict, agent_id: str, unit_id: str | None) -> list[str]:
+    """Warnings for a prompt served in a project that has units; never an error."""
+    project_id = state.get("core_identity", {}).get("project_id", "")
+    if not project_id:
+        return []
+    units, _unit = _board_unit(project_id, unit_id or "")
+    if not units:
+        return []
+    warnings = []
+    if not unit_id and _projection_paths(agent_id) == DELIVERY_PROJECTION:
+        warnings.append(
+            f"project has units but {agent_id} was served without --unit; "
+            "its envelope carries no rulings on a unit"
+        )
+    from core.engine import standing_rules
+    if not (_project_dir(project_id) / standing_rules.REGISTER_RELATIVE).is_file():
+        warnings.append(
+            "project has units but no standing-rule register "
+            f"({standing_rules.REGISTER_RELATIVE.as_posix()}); no Standing Rules block is served"
+        )
+    return warnings
+
+
 class PromptAssembler:
     """
     Assembles agent system prompts by injecting scoped state context
@@ -1044,6 +1134,15 @@ class PromptAssembler:
         readable = compose_grounded_context(kept) if dropped else text
         return delivered, readable, "\n\n".join(skill_parts)
 
+    def _skill_allowed(self, agent_id: str, name: str) -> bool:
+        """True when SKILL_ACCESS grants the skill to the agent (an uninstalled skill counts)."""
+        try:
+            bridge = self._bridge()
+            skill = bridge.get_skill(name)
+            return bool(bridge.is_skill_authorized(agent_id, skill.key if skill else name))
+        except Exception:
+            return False
+
     def _skill_recommendations(
         self,
         state: dict,
@@ -1143,6 +1242,7 @@ class PromptAssembler:
                 sections.append(wire)
 
         optional_keys = (
+            UNIT_RULINGS_KEY,
             "injected_consultation_question",
             "injected_consultation_context",
             "injected_consultation_synthesis",
@@ -1197,7 +1297,12 @@ class PromptAssembler:
         state_yaml = yaml.dump(compact, default_flow_style=False,
                                allow_unicode=True, sort_keys=False)
         if estimate_tokens(state_yaml) > _COMPRESSION_TOKEN_THRESHOLD:
+            granted_evaluation = compact.get("evaluation")
             compact = compress(compact, mode="summary")
+            if granted_evaluation:
+                # The summary fields have no evaluation section; the evaluator and the
+                # trainer are granted it because it is the input they work on.
+                compact["evaluation"] = granted_evaluation
             state_yaml = yaml.dump(
                 compact,
                 default_flow_style=False,
@@ -1267,6 +1372,12 @@ class PromptAssembler:
             _skill_request_terms(extra_context) if inline_skills else ("", "")
         )
         recommendations = self._skill_recommendations(state, extra_context)
+        # A skill the agent is not authorized for is never asked of it, REQUIRED or not.
+        not_authorized = [
+            r for r in recommendations if not self._skill_allowed(canonical_agent_id, r.skill)
+        ]
+        all_recommendations = recommendations
+        recommendations = [r for r in recommendations if r not in not_authorized]
         required_skills = [
             str(rec.skill) for rec in recommendations if getattr(rec, "required", False)
         ]
@@ -1285,7 +1396,7 @@ class PromptAssembler:
             context["injected_inlined_skills"], delivery_record = (
                 self._build_inline_skill_block(
                     canonical_agent_id,
-                    recommendations,
+                    all_recommendations,  # it records each unauthorized skill as not inlined
                     delivered=delivered_names,
                     arrival=arrival,
                 )
@@ -1297,6 +1408,10 @@ class PromptAssembler:
             state, extra_context, recommendations, inlined_names, delivered_names,
             request_note,
         )
+        if not_authorized:
+            context["injected_recommended_skill_use"] = _with_unauthorized_note(
+                context["injected_recommended_skill_use"], not_authorized
+            )
         skill_access_block = self._build_skill_access_block(
             canonical_agent_id,
             authorized_skills,
@@ -1405,9 +1520,7 @@ class PromptAssembler:
         if not project_id:
             return ""
         from core.engine import standing_rules
-        from core.utils.config import resolve_project_dir
-        register = (resolve_project_dir(project_id, projects_root=ROOT / "projects")
-                    / standing_rules.REGISTER_RELATIVE)
+        register = _project_dir(project_id) / standing_rules.REGISTER_RELATIVE
         rules = standing_rules.rules_for_agent(standing_rules.load_register(register), agent_id)
         return standing_rules.render_block(
             rules, f"projects/{project_id}/{standing_rules.REGISTER_RELATIVE.as_posix()}")
@@ -1518,7 +1631,8 @@ class PromptAssembler:
 
         Strategy:
           1. Query ChromaDB-backed vector context when configured.
-          2. Otherwise query agent_graph SQLite tables for this agent's node + direct edges.
+          2. Otherwise query agent_graph SQLite tables for this agent's node + direct edges,
+             keeping only edges that name this project; with none, there is no section.
         Returns a compact string or "" if unavailable.
         Never raises.
         """
@@ -1535,8 +1649,11 @@ class PromptAssembler:
         try:
             from core.db import query_graph_node, query_graph_edges
             node = query_graph_node(agent_id)
-            edges = query_graph_edges(agent_id, limit=5)
-            if node or edges:
+            edges = [
+                e for e in query_graph_edges(agent_id, limit=500)
+                if project_id and project_id in json.dumps(e, default=str)
+            ][:5]
+            if edges:
                 lines = ["## Agent Graph Context"]
                 if node:
                     lines.append(f"Node: {node.get('label', agent_id)} (type={node.get('type', '?')})")

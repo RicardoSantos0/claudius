@@ -740,9 +740,11 @@ def _cli_check_risk(args: list[str]) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python core/consultation_engine.py <create|show|check-risk> [options]")
-        sys.exit(1)
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print("Usage: python mas/core/engine/consultation_engine.py "
+              "<create|show|check-risk> [options]\n"
+              "Run a command with --help for its options.")
+        sys.exit(0 if len(sys.argv) > 1 else 1)
 
     cmd = sys.argv[1]
     rest = sys.argv[2:]

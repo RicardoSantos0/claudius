@@ -179,7 +179,11 @@ def mas_status(project_id: str) -> str:
     ci = st.get("core_identity", {})
     wf = st.get("workflow", {})
     pending = [h for h in wf.get("handoff_history", []) if _is_pending(h)]
-    from core.engine.lifecycle_guard import cadence_overdue, stale_delegations
+    from core.engine.lifecycle_guard import (
+        cadence_overdue,
+        stale_delegations,
+        trust_review_due,
+    )
 
     return _yaml({
         "project_id": project_id,
@@ -191,6 +195,7 @@ def mas_status(project_id: str) -> str:
         "pending_handoffs": len(pending),
         "stale_delegation": stale_delegations(st),
         "cadence_overdue": cadence_overdue(st),
+        "trust_review_due": trust_review_due(st),
         "units": TaskBoard(project_id).read_units(),
     })
 
@@ -404,8 +409,16 @@ def mas_next_agent(project_id: str) -> str:
 
 
 @mcp.tool()
-def mas_prompt(project_id: str, agent_id: str = "") -> str:
-    """Assemble the next agent prompt (or a specific agent's) for manual/MCP execution."""
+def mas_prompt(
+    project_id: str, agent_id: str = "", unit: str = "", mentions: list[str] | None = None
+) -> str:
+    """Assemble the next agent prompt (or a specific agent's) for manual/MCP execution.
+
+    unit: the delivery unit being worked on; the prompt then lists every recorded decision
+    naming the unit, one of its aliases or an id in mentions. A project with units warns,
+    in a leading [warn] line, when a delivery agent gets no unit. mentions needs unit."""
+    if mentions and not unit:
+        return "Error: mentions needs unit (CLI: --mentions needs --unit)"
     from core.engine.orchestration_loop import OrchestrationLoop, LoopConfig
     from core.engine.prompt_assembler import PromptAssembler
     from core.engine.agent_ids import normalize_agent_id
@@ -417,7 +430,8 @@ def mas_prompt(project_id: str, agent_id: str = "") -> str:
         aid = OrchestrationLoop(LoopConfig(project_id=project_id))._determine_next_agent(state)
     agents_dir = mas_root().parent / "agents"
     assembler = PromptAssembler(agents_dir=agents_dir)
-    prompt_text = assembler.assemble(aid, state)
+    unit_context, warnings = _unit_context(state, aid, unit, mentions)
+    prompt_text = assembler.assemble(aid, state, unit_context)
     try:
         from core.db import record_prompt_estimate
         record_prompt_estimate(
@@ -429,7 +443,19 @@ def mas_prompt(project_id: str, agent_id: str = "") -> str:
         )
     except Exception:
         pass
-    return prompt_text
+    return "".join(f"[warn] {w}\n" for w in warnings) + prompt_text
+
+
+def _unit_context(
+    state: dict, agent_id: str, unit: str, mentions: list[str] | None
+) -> tuple[dict | None, list[str]]:
+    """The extra context carrying the unit's rulings, and the warnings for this dispatch."""
+    from core.engine import prompt_assembler
+    warnings = prompt_assembler.unit_warnings(state, agent_id, unit or None)
+    if not unit:
+        return None, warnings
+    return {prompt_assembler.UNIT_RULINGS_KEY: prompt_assembler.unit_rulings_section(
+        state, unit, mentions or ())}, warnings
 
 
 @mcp.tool()
@@ -447,11 +473,18 @@ def mas_prompt_envelope(
     available_models: str = "",
     excluded_models: str = "",
     handoff_id: str = "",
+    unit: str = "",
+    mentions: list[str] | None = None,
 ) -> str:
     """Return a structured provider-neutral manual execution envelope as YAML.
 
     The dispatch serves a pending handoff: `handoff_id`, else the oldest pending one
-    addressed to the agent. Ingesting against the dispatch completes it."""
+    addressed to the agent. Ingesting against the dispatch completes it. When several
+    are pending for the agent, pass `handoff_id`; the reply is an Error naming them.
+    unit and mentions add the unit's recorded rulings, as in mas_prompt; the envelope
+    carries any warnings under `warnings`. mentions needs unit."""
+    if mentions and not unit:
+        return "Error: mentions needs unit (CLI: --mentions needs --unit)"
     from core.engine.agent_ids import normalize_agent_id
     from core.engine.execution_profile_router import (
         ExecutionProfileRouter,
@@ -469,7 +502,8 @@ def mas_prompt_envelope(
     )
     phase = state.get("core_identity", {}).get("current_phase", "")
     assembler = PromptAssembler(agents_dir=mas_root().parent / "agents")
-    prompt_text = assembler.assemble(aid, state)
+    unit_context, warnings = _unit_context(state, aid, unit, mentions)
+    prompt_text = assembler.assemble(aid, state, unit_context)
     router = ExecutionProfileRouter()
     selection = router.resolve(
         aid,
@@ -499,13 +533,15 @@ def mas_prompt_envelope(
     )
     from core.engine.handoff_engine import HandoffEngine
 
+    try:
+        served = HandoffEngine().serving_handoff(_sm(project_id), aid, handoff_id or None)
+    except ValueError as exc:
+        return f"Error: {str(exc).replace('--handoff-id', 'handoff_id')}"
     router.record_route_selection(
         project_id,
         selection,
         prompt_metadata=assembler.last_prompt_metadata,
-        served_handoff_id=HandoffEngine().serving_handoff(
-            _sm(project_id), aid, handoff_id or None
-        ),
+        served_handoff_id=served,
     )
     try:
         from core.db import record_prompt_estimate
@@ -513,21 +549,22 @@ def mas_prompt_envelope(
             project_id,
             aid,
             assembler.last_token_count,
-            metadata=assembler.last_prompt_metadata,
+            metadata={**assembler.last_prompt_metadata, "dispatch_id": selection.dispatch_id},
             note=f"MCP prompt-envelope preview assembled for {aid}",
         )
     except Exception:
         pass
-    return _yaml(
-        build_manual_envelope(
-            project_id,
-            aid,
-            phase,
-            prompt_text,
-            selection,
-            prompt_metadata=assembler.last_prompt_metadata,
-        )
+    envelope = build_manual_envelope(
+        project_id,
+        aid,
+        phase,
+        prompt_text,
+        selection,
+        prompt_metadata=assembler.last_prompt_metadata,
     )
+    if warnings:
+        envelope["warnings"] = warnings
+    return _yaml(envelope)
 
 
 @mcp.tool()
@@ -932,7 +969,8 @@ def mas_update_status(project_id: str, task_id: str, status: str, notes: str = "
 @mcp.tool()
 def mas_create_unit(project_id: str, unit_json: str) -> str:
     """Add a delivery unit (week, chapter, release) at stage authoring.
-    unit_json: {"unit_id": ..., "title": ..., "template": true|false}. At most one template."""
+    unit_json: {"unit_id": ..., "title": ..., "aliases": [...], "template": true|false}. At most one
+    template. aliases are other names the unit goes by in decisions (mas_prompt unit= matches them)."""
     try:
         return f"[ok] Created unit: {TaskBoard(project_id).create_unit(json.loads(unit_json))}"
     except Exception as e:
@@ -948,6 +986,37 @@ def mas_set_unit_stage(project_id: str, unit_id: str, stage: str, decision_id: s
     except Exception as e:
         return f"Error: {e}"
     return f"[ok] {unit_id} -> {stage} ({decision_id})"
+
+
+@mcp.tool()
+def mas_add_finding(project_id: str, unit_id: str, finding_id: str, file: str, text: str) -> str:
+    """Open a finding on a delivery unit: an id, the file it concerns and one line. Shell twin:
+    `python -m core.engine.task_board add-finding`. mas_release_check refuses while one is open."""
+    try:
+        TaskBoard(project_id).add_finding(unit_id, finding_id, file, text)
+    except Exception as e:
+        return f"Error: {e}"
+    return f"[ok] {unit_id}: finding {finding_id} open"
+
+
+@mcp.tool()
+def mas_close_finding(project_id: str, unit_id: str, finding_id: str, decision_id: str) -> str:
+    """Close an open finding of a delivery unit, recording the decision id of the closure."""
+    try:
+        TaskBoard(project_id).close_finding(unit_id, finding_id, decision_id)
+    except Exception as e:
+        return f"Error: {e}"
+    return f"[ok] {unit_id}: finding {finding_id} closed ({decision_id})"
+
+
+@mcp.tool()
+def mas_set_reviewed_commit(project_id: str, unit_id: str, sha: str) -> str:
+    """Record the commit a unit's review covered (7 to 64 hex characters)."""
+    try:
+        TaskBoard(project_id).set_reviewed_commit(unit_id, sha)
+    except Exception as e:
+        return f"Error: {e}"
+    return f"[ok] {unit_id}: reviewed commit {sha.strip().lower()}"
 
 
 @mcp.tool()
@@ -1230,21 +1299,30 @@ def mas_decide(
     alternatives_considered: list[str] | None = None,
     related_to: list[str] | None = None,
     decision_id: str = "",
+    source: str = "",
+    unit: str = "",
+    supersedes_acceptance: list[str] | None = None,
+    criteria_unchanged: bool = False,
 ) -> str:
     """Record a decision in shared state and decisions/decision_log.yaml together.
 
     The documented way to record a decision (parity with `mas decide`). The id is
-    minted from the higher of both stores unless given. Returns the id, plus a
-    warning when alternatives_considered or related_to is missing."""
+    minted from the higher of both stores unless given. `source` is required:
+    instructor, master_orchestrator, user_authorized_bypass or measurement.
+    `supersedes_acceptance` entries are "<id>" or "<id>:<remainder still owed>"; a
+    task in related_to that cites open criteria needs those or criteria_unchanged.
+    Returns the id, plus a warning when alternatives_considered or related_to is missing."""
     sm = _get_sm(project_id)
     if not sm.exists():
         return f"Error: Project '{project_id}' not found."
     entry, result = sm.record_decision(
         value, rationale, alternatives_considered or [], related_to or [],
-        decision_id=decision_id or None,
+        decision_id=decision_id or None, source=source or None, unit=unit or None,
+        supersedes_acceptance=supersedes_acceptance, criteria_unchanged=criteria_unchanged,
+        require_source=True,
     )
     if not result:
-        return f"DENIED: {getattr(result, 'reason', 'denied')}"
+        return f"DENIED: {result.reason}" + (f". {result.guidance}" if result.guidance else "")
     note = f" Warning: {result.guidance}" if result.guidance else ""
     return f"OK: decision {entry['decision_id']} recorded in both stores.{note}"
 
@@ -1436,6 +1514,38 @@ def mas_handoff_complete(project_id: str, handoff_id: str, reason: str,
 
 
 @mcp.tool()
+def mas_approve_plan(project_id: str, decision_id: str) -> str:
+    """Mark the execution plan approved, citing the approving decision (it must be in the decision
+    log). Keeps every other byte of the plan file. Standard mode enters execution only on a plan
+    approved this way. CLI twin: `mas approve-plan`."""
+    sm = _get_sm(project_id)
+    if not sm.exists():
+        return f"Error: Project '{project_id}' not found."
+    from core.engine.lifecycle_guard import approve_plan, decision_ids_in
+    try:
+        path = approve_plan(sm.project_dir, decision_id, decision_ids_in(sm.load(), sm.project_dir))
+    except ValueError as exc:
+        return f"Error: {exc}"
+    return f"[ok] {path} approved by {decision_id}"
+
+
+@mcp.tool()
+def mas_release_check(project_id: str, unit_id: str, commit: str, decision_id: str = "") -> str:
+    """Read-only: say whether a unit may be released, listing every reason it may not (not on the
+    board, stage short of approved, an open finding no decision accepts, another commit than the
+    reviewed one). decision_id must name each open finding it accepts. CLI twin: `mas release-check`."""
+    sm = _get_sm(project_id)
+    if not sm.exists():
+        return f"Error: Project '{project_id}' not found."
+    from core.engine.task_board import release_check
+    reasons = release_check(project_id, unit_id, commit, decision_id or None,
+                            projects_root=sm.projects_root)
+    if reasons:
+        return "\n".join(f"[refused] {r}" for r in reasons)
+    return f"[ok] unit {unit_id} may be released at {commit}"
+
+
+@mcp.tool()
 def mas_close_preflight(project_id: str) -> str:
     """Read-only: list what blocks `mas close` (pending handoffs, open questions older than
     30 days, released units without an approvals row, memory_routing.yaml, repair debt).
@@ -1571,7 +1681,11 @@ def mas_lifecycle_check(project_id: str, phase: str) -> str:
     in lite). Surfaced here so every provider surface gates on it identically.
     """
     import yaml
-    from core.engine.lifecycle_guard import LifecycleGuard, check_execution_entry
+    from core.engine.lifecycle_guard import (
+        LifecycleGuard,
+        check_execution_entry,
+        check_plan_approval,
+    )
     result = LifecycleGuard().check_phase_artifacts(phase, resolve_project_dir(project_id))
     violations = list(result.violations)
     warnings = list(result.warnings)
@@ -1579,15 +1693,24 @@ def mas_lifecycle_check(project_id: str, phase: str) -> str:
 
     if phase == "execution":
         try:
+            from core.engine.lifecycle_guard import _project_mode
             from core.engine.task_board import TaskBoard
-            mode = (_sm(project_id).load().get("core_identity", {}) or {}).get("mode", "standard")
+            sm = _sm(project_id)
+            state = sm.load()
+            mode = _project_mode(state)
+            # The plan check reads no board, so it runs first and survives an unreadable one.
+            plan = check_plan_approval(sm.project_dir, mode, state)
+            violations.extend(plan.violations)
+            warnings.extend(plan.warnings)
+            passed = passed and plan.passed
             entry = check_execution_entry({"tasks": TaskBoard(project_id).list_tasks()}, mode=mode)
             violations.extend(entry.violations)
             warnings.extend(entry.warnings)
             passed = passed and entry.passed
-        except Exception as exc:  # never let the gate crash the artifact check
-            warnings.append({"invariant": "execution-entry-gate",
-                             "detail": f"gate check skipped: {exc}", "severity": "warn"})
+        except Exception as exc:  # a gate that cannot run does not pass
+            violations.append({"invariant": "execution-entry-gate",
+                               "detail": f"gate check failed: {exc}", "severity": "block"})
+            passed = False
 
     return yaml.dump({"passed": passed, "violations": violations, "warnings": warnings},
                      default_flow_style=False, allow_unicode=True)

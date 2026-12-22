@@ -45,6 +45,9 @@ class IngestResult:
     warnings: list[str] = field(default_factory=list)
 
 
+_ALL_EVENTS = 10_000_000  # a named dispatch or a replay hides nowhere: search every event
+
+
 def _event_inputs(row: dict) -> dict:
     try:
         payload = json.loads(row.get("payload") or "{}")
@@ -59,7 +62,11 @@ def verify_manual_dispatch(
     phase: str,
     receipt: dict | None,
 ) -> dict:
-    """Compare a manual execution receipt with the latest dispatch selection."""
+    """Compare a manual execution receipt with the dispatch it names.
+
+    A receipt that names a dispatch id is verified against that dispatch; without
+    a receipt the agent's newest selection for the phase is the reference.
+    """
     from core.db import query_events
 
     def _query(**kwargs) -> list[dict]:
@@ -70,31 +77,52 @@ def verify_manual_dispatch(
             # Treat that as untracked, never as proof of a dispatch.
             return []
 
+    named_id = str((receipt or {}).get("dispatch_id") or "").strip()
     selection = None
     selection_action_id = None
+    # Newest first. A receipt picks the dispatch it names, so a newer one stays
+    # unspent; without a receipt the newest selection for the phase is the reference.
     for row in _query(
         project_id=project_id,
         agent_id=agent_id,
         action_type="decision_recorded",
-        limit=100,
+        limit=_ALL_EVENTS if receipt else 100,
     ):
         inputs = _event_inputs(row)
         candidate = inputs.get("route_selection", {})
-        if (
-            inputs.get("decision_type") == "execution_route_selection"
-            and isinstance(candidate, dict)
-            and str(candidate.get("phase") or "") == str(phase or "")
+        if inputs.get("decision_type") != "execution_route_selection" or not isinstance(
+            candidate, dict
         ):
+            continue
+        if receipt:
+            matches = bool(named_id) and (
+                str(candidate.get("dispatch_id") or "").lower() == named_id.lower()
+            )
+        else:
+            matches = str(candidate.get("phase") or "") == str(phase or "")
+        if matches:
             selection = candidate
             selection_action_id = row.get("action_id") or row.get("id")
             break
 
-    if not selection:
+    if receipt and not selection:
         return {
-            "status": "unmatched" if receipt else "legacy_untracked",
+            "status": "mismatch",
             "accepted": False,
             "required": False,
-            "dispatch_id": (receipt or {}).get("dispatch_id"),
+            "dispatch_id": named_id or None,
+            "evidence": "none",
+            "reason": (
+                f"dispatch {named_id} not found for {agent_id} in {project_id}"
+                if named_id else "receipt names no dispatch id"
+            ),
+        }
+    if not selection:
+        return {
+            "status": "legacy_untracked",
+            "accepted": False,
+            "required": False,
+            "dispatch_id": None,
             "evidence": "none",
             "reason": "no matching persisted dispatch selection",
         }
@@ -168,7 +196,7 @@ def verify_manual_dispatch(
     for row in _query(
         project_id=project_id,
         action_type="dispatch_receipt",
-        limit=100,
+        limit=_ALL_EVENTS,
     ):
         if str(_event_inputs(row).get("dispatch_id") or "") == dispatch_id:
             return {
@@ -262,6 +290,14 @@ def _task_text(parsed, phase: str) -> str:
     return f"{phase} phase output (manual ingest)"
 
 
+def _delegation_task(parsed, nxt: str, acting: str, phase: str) -> str:
+    """Delegation record text: `Delegated to <agent>: ` and the reply's `task`, else its `rsn`, else who asked."""
+    for candidate in ((parsed.raw_wire or {}).get("task"), parsed.reasoning):
+        if isinstance(candidate, str) and candidate.strip():
+            return f"Delegated to {nxt}: " + " ".join(candidate.split())[:_TASK_TEXT_LIMIT]
+    return f"Delegated to {nxt}: requested by {acting} during {phase}"
+
+
 def _record_approvals(sm, wire: dict, acting: str, handoff_id: str) -> list[str]:
     """prop-003: a release ingest writes one decisions.approvals row per approval.
 
@@ -272,6 +308,7 @@ def _record_approvals(sm, wire: dict, acting: str, handoff_id: str) -> list[str]
     raw = wire.get("approvals") or wire.get("approval") or []
     rows = [raw] if isinstance(raw, dict) else list(raw) if isinstance(raw, list) else []
     problems: list[str] = []
+    on_board: set[str] | None = None
     for row in rows:
         if not isinstance(row, dict) or not str(row.get("decision") or "").strip():
             problems.append("approval row skipped: it must cite its approving decision")
@@ -284,7 +321,27 @@ def _record_approvals(sm, wire: dict, acting: str, handoff_id: str) -> list[str]
             )
             if not written.success:
                 problems.append(f"approval row refused: {written.reason}")
+            else:
+                if on_board is None:
+                    on_board = _board_unit_names(sm)
+                unit = str(row.get("unit") or "").strip()
+                if unit.lower() not in on_board:
+                    problems.append(
+                        f"approval row recorded for unit '{unit or '?'}', which is not on the "
+                        "task board; create it with `create-unit` or correct the name"
+                    )
     return problems
+
+
+def _board_unit_names(sm) -> set[str]:
+    """Lower-case ids and aliases of the units on the project's task board (read only)."""
+    from core.engine.task_board import TaskBoard
+
+    names: set[str] = set()
+    for unit in TaskBoard(sm.project_id, projects_root=sm.projects_root).read_units():
+        names.add(str(unit.get("unit_id") or "").lower())
+        names.update(str(a).lower() for a in unit.get("aliases") or [])
+    return names
 
 
 _DEFAULT_MAX_PROMPT_TOKENS = 2_000_000
@@ -319,7 +376,7 @@ def apply_ingest(
     from time import perf_counter
 
     from core.engine.response_parser import ResponseParser, status_ends_phase
-    from core.engine.shared_state_manager import SharedStateManager
+    from core.engine.shared_state_manager import SharedStateManager, _decision_ident
     from core.engine.handoff_engine import HandoffEngine
     from core.engine.orchestration_loop import OrchestrationLoop, LoopConfig, _next_phase
     from core.engine.agent_ids import normalize_agent_id
@@ -421,6 +478,7 @@ def apply_ingest(
             mode=mode,
             project_dir=sm.project_dir,
             task_board_data=task_board_data,
+            shared_state=state,
         )
         if transition_gate.blocked:
             details = []
@@ -607,9 +665,14 @@ def apply_ingest(
             normalized["alternatives_considered"] = normalized["alt"]
         if "related_to" not in normalized and "rel" in normalized:
             normalized["related_to"] = normalized["rel"]
-        sm.append(
+        appended = sm.append(
             "master_orchestrator", "decisions", "decision_log", normalized
         )
+        if not appended:
+            warnings.append(
+                f"decision {_decision_ident(normalized) or '(unidentified)'} was not "
+                f"recorded: {appended.reason}"
+            )
     for artifact in parsed.artifacts:
         sm.append(
             "master_orchestrator", "artifacts", "documents", artifact
@@ -675,8 +738,9 @@ def apply_ingest(
         try:
             dh = he.create(
                 sm=sm, from_agent="master_orchestrator", to_agent=nxt, phase=phase,
-                task_description=f"Delegated to {nxt} (requested by {acting} during {phase})",
+                task_description=_delegation_task(parsed, nxt, acting, phase),
                 payload={"summary": parsed.reasoning or "delegation",
+                         "record_kind": "delegation",
                          "artifacts_produced": [], "decisions_made": [],
                          "open_questions": [], "constraints_for_next": [],
                          "shared_state_fields_modified": []},

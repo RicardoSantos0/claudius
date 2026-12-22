@@ -94,8 +94,8 @@ def _apply_supersession(state: dict, decision: dict) -> str | None:
     An entry is a criterion id (superseded in whole) or ``{"id", "remainder"}``
     (partial: the remainder is what is still owed). Only status, superseded_by
     and remainder change; the criterion text and its ``met`` flag keep their
-    history. Returns an error reason, leaving ``state`` untouched, when an id
-    matches no criterion; None when applied or when the decision carries none.
+    history. Returns an error reason, leaving ``state`` untouched, when an id or
+    remainder is empty or an id matches no criterion; None when applied or when the decision carries none.
     """
     named = decision.get("supersedes_acceptance")
     if not named:
@@ -104,7 +104,14 @@ def _apply_supersession(state: dict, decision: dict) -> str | None:
     if not isinstance(criteria, list):
         return "supersedes_acceptance_without_criteria"
     updates = []
-    for entry in [named] if isinstance(named, (str, dict)) else named:
+    entries = [named] if isinstance(named, (str, dict)) else list(named)
+    for entry in entries:
+        key = entry.get("id") if isinstance(entry, dict) else entry
+        blank_remainder = isinstance(entry, dict) and "remainder" in entry and not str(entry["remainder"] or "").strip()
+        if not str(key or "").strip() or blank_remainder:
+            # Never the whole criterion: the same refusal `mas decide` gives, on every path.
+            return f"supersedes_entry_incomplete:{key or ''}"
+    for entry in entries:
         key = entry.get("id") if isinstance(entry, dict) else entry
         match = next((c for c in criteria if _acceptance_matches(c, str(key))), None)
         if match is None:
@@ -183,6 +190,8 @@ def _max_numeric_decision_id(decisions: Any) -> int:
 # --- DECISION-RECORD FIELD GATE (p-005) ---
 
 DECISION_LOG_FIELD_PATH = "decisions.decision_log"
+SNAPSHOT_KEEP_NEWEST = 10
+_SNAPSHOT_NAME = re.compile(r"shared_state_snapshot_(?P<label>.+)_(?P<ts>\d{8}T\d{6})\.yaml")
 
 
 def decision_field_advisory(item: Any) -> tuple[list[str], str]:
@@ -202,16 +211,40 @@ def decision_field_advisory(item: Any) -> tuple[list[str], str]:
     from core.engine.metrics_engine import missing_decision_fields
 
     missing = missing_decision_fields(item)
-    if not missing:
+    no_source = not item.get("source")
+    if not missing and not no_source:
         return [], ""
     label = item.get("decision_id") or item.get("id") or "(unidentified)"
-    return missing, (
+    advisory = (
         f"decision {label} recorded without canonical field(s): "
         f"{', '.join(missing)}. decision_quality reads exactly these names, so a "
         f"field spelled otherwise scores zero. Add them while the reasoning is at "
         f"hand: back-filled later they move the score without recording anything "
         f"that was not already decided. The record is stored as written."
+    ) if missing else (
+        f"decision {label} is stored as written."
     )
+    if no_source:
+        advisory += (
+            f" It names no source: `mas decide --source` takes "
+            f"{', '.join(DECISION_SOURCES)}, so a later reader can tell who ruled."
+        )
+    return missing + (["source"] if no_source else []), advisory
+
+
+DECISION_SOURCES = ("instructor", "master_orchestrator", "user_authorized_bypass", "measurement")
+
+
+def parse_supersedes(named: Any) -> list:
+    """`id` or `id:remainder` strings to the entries _apply_supersession reads."""
+    entries: list = []
+    for raw in [named] if isinstance(named, str) else (named or []):
+        if isinstance(raw, str) and ":" in raw:
+            key, remainder = raw.split(":", 1)
+            entries.append({"id": key.strip(), "remainder": remainder.strip()})
+        else:
+            entries.append(raw.strip() if isinstance(raw, str) else raw)
+    return entries
 
 
 # --- INITIAL STATE FACTORY ---
@@ -722,14 +755,30 @@ class SharedStateManager:
         related_to: list[str],
         decision_id: str | None = None,
         agent_id: str = "master_orchestrator",
+        *,
+        source: str | None = None,
+        unit: str | None = None,
+        supersedes_acceptance: Any = None,
+        criteria_unchanged: bool = False,
+        require_source: bool = False,
     ) -> tuple[dict, WriteResult]:
         """Record one decision through the engine: the documented write path.
 
         Shared by `mas decide` and the `mas_decide` MCP tool so both land the same
         record in both stores. Returns (entry, WriteResult); on success the id is
         the one given or the next free numeric id.
+
+        prop-20261130-001-004: with `require_source` (both surfaces) a decision
+        names who ruled; a task named in `related_to` that cites criteria still
+        open needs `supersedes_acceptance` or `criteria_unchanged`. Every refusal
+        comes before the first write.
         """
         state = self.load()
+        supersedes = parse_supersedes(supersedes_acceptance)
+        refusal = self._decision_refusal(
+            state, source, require_source, supersedes, criteria_unchanged, related_to)
+        if refusal is not None:
+            return {}, refusal
         phase = state.get("core_identity", {}).get("current_phase")
         in_state = state.get("decisions", {}).get("decision_log", []) or []
         entry = {
@@ -741,7 +790,72 @@ class SharedStateManager:
             "phase": phase,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
+        if source:
+            entry["source"] = source
+        if unit:
+            entry["unit"] = unit
+        if supersedes:
+            entry["supersedes_acceptance"] = supersedes
+        if criteria_unchanged:
+            entry["criteria_unchanged"] = True
         return entry, self.append(agent_id, "decisions", "decision_log", entry)
+
+    def _decision_refusal(self, state: dict, source: str | None, require_source: bool,
+                          supersedes: list, criteria_unchanged: bool,
+                          related_to: list[str]) -> WriteResult | None:
+        """The reason `mas decide` refuses a decision before writing it, or None."""
+        listed = ", ".join(DECISION_SOURCES)
+        for entry in supersedes:
+            key = entry.get("id") if isinstance(entry, dict) else entry
+            blank_remainder = isinstance(entry, dict) and "remainder" in entry and not entry["remainder"]
+            if not str(key or "").strip() or blank_remainder:
+                return WriteResult(
+                    False, f"supersedes_entry_incomplete:{key or ''}",
+                    "--supersedes-acceptance takes <id> or <id>:<remainder still owed>; "
+                    "an empty id or an empty remainder is refused, not read as the whole criterion.")
+        if source and source not in DECISION_SOURCES:
+            return WriteResult(False, f"unknown_decision_source:{source}", f"source is one of {listed}.")
+        if require_source and not source:
+            return WriteResult(False, "decision_source_required", f"name who ruled: {listed}.")
+        if supersedes and criteria_unchanged:
+            return WriteResult(False, "supersedes_and_unchanged_conflict",
+                               "a decision either supersedes criteria or leaves them unchanged.")
+        if supersedes or criteria_unchanged:
+            return None
+        open_cited = self._open_criteria_cited_by(state, related_to)
+        if open_cited:
+            return WriteResult(
+                False, "criteria_not_addressed:" + ",".join(open_cited),
+                f"task(s) named in related_to cite {', '.join(open_cited)}: pass "
+                "--supersedes-acceptance <id>[:<remainder>] for those the decision changes, "
+                "or --criteria-unchanged.")
+        return None
+
+    def _open_criteria_cited_by(self, state: dict, related_to: list[str]) -> list[str]:
+        """Criteria still in force that the tasks named in `related_to` cite."""
+        tasks = {str(r) for r in related_to}
+        if not tasks:
+            return []
+        from core.engine.task_board import TaskBoard
+
+        try:
+            board = TaskBoard(self.project_id, projects_root=self.projects_root)
+            rows = [t for t in (board.get_task(t) for t in sorted(tasks)) if t]
+        except Exception as exc:
+            logger.debug("task board unreadable for criteria check: %s", exc)
+            return []
+        criteria = state.get("project_definition", {}).get("acceptance_criteria")
+        if not isinstance(criteria, list):
+            return []
+        cited: list[str] = []
+        for row in rows:
+            for ref in row.get("acceptance_criteria") or []:
+                key = str(ref.get("id") if isinstance(ref, dict) else ref)
+                match = next((c for c in criteria if _acceptance_matches(c, key)), None)
+                if (match is not None and match.get("status") != "superseded"
+                        and key not in cited):
+                    cited.append(key)
+        return cited
 
     def _decision_event(self, agent_id: str, decision: Any, state: dict) -> dict:
         """The decision_recorded event, under the key `mas sync` uses, as append_event keywords."""
@@ -929,7 +1043,36 @@ class SharedStateManager:
         snap_path = self.project_dir / f"shared_state_snapshot_{phase}_{ts}.yaml"
         shutil.copy2(self.state_path, snap_path)
         self.logger.log_phase_transition(self.project_id, "current", phase)
+        self._cap_snapshots(snap_path)
         return snap_path
+
+    def _cap_snapshots(self, just_written: Path) -> None:
+        """Keep the newest SNAPSHOT_KEEP_NEWEST snapshots and the first of each label.
+
+        Only files directly in the project folder whose whole name is
+        shared_state_snapshot_<label>_<timestamp>.yaml are candidates. Order comes from
+        the timestamp in the name, because file times are rewritten by file sync. The file
+        just written is never deleted, and a failed delete never fails the snapshot.
+        """
+        found = []
+        for path in self.project_dir.iterdir():
+            match = _SNAPSHOT_NAME.fullmatch(path.name)
+            if match and path.is_file() and not path.is_symlink():
+                found.append((match["ts"], match["label"], path))
+        found.sort(key=lambda item: (item[0], item[1]))
+        keep = {p for _, _, p in found[-SNAPSHOT_KEEP_NEWEST:]}
+        seen: set[str] = set()
+        for _, label, path in found:
+            if label not in seen:
+                seen.add(label)
+                keep.add(path)
+        for _, _, path in found:
+            if path in keep or path == just_written:
+                continue
+            try:
+                path.unlink()
+            except OSError as exc:
+                logger.debug("snapshot cap could not delete %s: %s", path, exc)
 
     def _flush_decisions_to_disk(self, state: dict | None = None) -> None:
         """Auto-flush all decisions from shared_state to decisions/decision_log.yaml.
