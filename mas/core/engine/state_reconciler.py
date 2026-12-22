@@ -107,6 +107,20 @@ def foreign_owner(state: dict) -> str | None:
     return None
 
 
+def describe_owner(project_id: str, owner: str) -> str:
+    """Who holds a project another machine has a claim on, in words.
+
+    A project handed over and not yet imported carries a marker value; the reader gets
+    the situation and the command, not the marker.
+    """
+    from core.engine.project_handover import PENDING
+
+    if owner.startswith(PENDING):
+        return (f"{project_id}: handed over by machine '{owner[len(PENDING):]}' and waiting for "
+                f"an owner; run `mas project import {project_id}` on the machine that takes it.")
+    return f"{project_id}: owned by machine '{owner}'; run `mas sync` there."
+
+
 def reconcile_project(project_id: str, state: dict, db_path: Path = DB_PATH,
                       dry_run: bool = False) -> dict:
     """Synthesize missing canonical events for one project. Returns a summary dict.
@@ -262,15 +276,20 @@ def _authoritative_state(project_id: str, state_file: str) -> dict | None:
 
 
 def reconcile_all(db_path: Path = DB_PATH, dry_run: bool = False,
-                  projects_dir: Path = PROJECTS_DIR) -> dict:
+                  projects_dir: Path | None = None) -> dict:
     """Reconcile every project with state (YAML, or a migrated SQL row). Returns a summary."""
+    projects_dir = PROJECTS_DIR if projects_dir is None else projects_dir
     from core.utils.config import iter_project_dirs
     results = []
+    skipped = []
     for d in iter_project_dirs(projects_root=projects_dir):  # flat + family-nested
         pid = d.name
         state = _authoritative_state(pid, os.path.join(str(d), "shared_state.yaml"))
         if state is None:
             continue
+        owner = foreign_owner(state)
+        if owner:
+            skipped.append({"project_id": pid, "owner": owner})
         results.append(reconcile_project(pid, state, db_path=db_path, dry_run=dry_run))
 
     total_added = sum(r.get("added", 0) for r in results)
@@ -281,4 +300,5 @@ def reconcile_all(db_path: Path = DB_PATH, dry_run: bool = False,
         "events_added": total_added,
         "dry_run": dry_run,
         "details": touched,
+        "skipped": skipped,
     }

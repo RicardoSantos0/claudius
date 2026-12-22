@@ -148,8 +148,8 @@ uv run python mas/core/engine/consultation_engine.py check-risk --project-id {pr
 
 ## Wire Protocol (debugging)
 ```bash
-uv run python -m core.wire_protocol encode '{payload_json}'
-uv run python -m core.wire_protocol decode '{wire_json}'
-uv run python -m core.wire_protocol validate '{wire_json}'
-uv run python -m core.wire_protocol codes
+uv run python -m core.utils.wire_protocol encode '{payload_json}'
+uv run python -m core.utils.wire_protocol decode '{wire_json}'
+uv run python -m core.utils.wire_protocol validate '{wire_json}'
+uv run python -m core.utils.wire_protocol codes
 ```

@@ -218,9 +218,11 @@ Send the execution plan back via handoff (see `_utilities.md` → `create`):
 - to: `master_orchestrator`, phase: `planning`, task: `Deliver execution plan for approval`
 - Summary must include: task/milestone counts, plan path, blocker count
 
-Before return, confirm the plan has `approval_status: approved` (legacy `status:
-approved` is accepted), every task has a stable ID, and every task, dependency, and
-milestone reference resolves. The engine reconciles this plan into shared state before
+Before return, confirm the plan carries `approval_status: pending_master_review`, every
+task has a stable ID, and every task, dependency, and milestone reference resolves. Never
+write `approved` or an `approval_decision` yourself: the master approves the plan with
+`mas approve-plan <project> --decision d-NNN`, and the engine refuses the move into
+execution until it has. The engine reconciles the approved plan into shared state before
 evaluation; invalid plans fail closed and existing progress is never reset.
 
 ## Skill: graphify (recon before decomposition)

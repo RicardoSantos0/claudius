@@ -828,10 +828,13 @@ def _cli_analyze(args: list[str]) -> None:
     import argparse
     p = argparse.ArgumentParser(prog="training_engine analyze")
     p.add_argument("--project-id", required=True)
-    p.add_argument("--projects-root", default="mas/projects")
+    p.add_argument("--projects-root", default=None,
+                   help="projects folder (default: the configured one; family folders are searched)")
     ns = p.parse_args(args)
 
-    project_dir = Path(ns.projects_root) / ns.project_id
+    from core.utils.config import resolve_project_dir
+    project_dir = resolve_project_dir(
+        ns.project_id, Path(ns.projects_root) if ns.projects_root else None)
     report_path = project_dir / "evaluation" / "evaluation_report.yaml"
 
     if not report_path.exists():
@@ -957,9 +960,11 @@ def _cli_exemplary(args: list[str]) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python core/training_engine.py <analyze|backlog|approve|reject|exemplary> [options]")
-        sys.exit(1)
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print("Usage: python mas/core/engine/training_engine.py "
+              "<analyze|backlog|approve|reject|exemplary> [options]\n"
+              "Run a command with --help for its options.")
+        sys.exit(0 if len(sys.argv) > 1 else 1)
 
     cmd = sys.argv[1]
     rest = sys.argv[2:]

@@ -13,6 +13,7 @@ A migrated project answers from its SQL row, so a read works with
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -96,6 +97,104 @@ def decisions(project_id: str, filter: str | None = None) -> list[dict]:
         return list(log)
     needle = filter.lower()
     return [d for d in log if needle in json.dumps(d, default=str).lower()]
+
+
+_SUPERSEDES = re.compile(
+    r"supersede[sd]?\s+(?:the\s+|decisions?\s+)?(d-\d+(?:\s*(?:,|and)\s*d-\d+)*)", re.I
+)
+
+
+def _leaf_text(node: Any) -> str:
+    """Every string value of a record, joined; keys are not searched."""
+    if isinstance(node, str):
+        return node
+    if isinstance(node, dict):
+        return " ".join(_leaf_text(v) for v in node.values())
+    if isinstance(node, (list, tuple)):
+        return " ".join(_leaf_text(v) for v in node)
+    return ""
+
+
+_NEGATION = re.compile(r"\b(?:not|never|no|nothing|neither|nor|cannot)\b|n't\b", re.I)
+
+
+_NOT_A_RULING = re.compile(r"\b(?:would|could|should|may|might)\b", re.I)
+_PROPOSED = re.compile(r"\bpropos(?:al|ed)\s+to\s*$", re.I)
+_TURNED_DOWN = re.compile(r"\b(?:rejected|declined|withdrawn)\b", re.I)
+
+
+def _superseded_in(text: str) -> list[str]:
+    """Decision ids that `text` supersedes.
+
+    A verb is negated when a negation word stands earlier in its own clause ("does not in any
+    way supersede", "no longer supersedes", "nothing here supersedes", "neither supersedes nor
+    changes"); a clause ends at . ; : , ! ? or a line break. A supersession that is only asked,
+    proposed, turned down or hypothetical marks nothing: a question mark ends its clause; it
+    follows "proposal to" or "proposed to"; "would", "could", "should", "may" or "might" stands
+    earlier in its clause; or "rejected", "declined" or "withdrawn" stands anywhere in its
+    sentence (a sentence ends at . ! ? or a line break). A doubtful case is missed rather than
+    a standing ruling hidden.
+    """
+    ids: list[str] = []
+    for match in _SUPERSEDES.finditer(text):
+        before, after = text[:match.start()], text[match.end():]
+        clause = re.split(r"[.;:,!?\n]", before)[-1]
+        sentence = re.split(r"[.!?\n]", before)[-1] + match.group(0) + re.split(r"[.!?\n]", after)[0]
+        asked = re.search(r"[.;:,!?\n]", after)
+        if (_NEGATION.search(clause) or _NOT_A_RULING.search(clause) or _PROPOSED.search(before)
+                or (asked and asked.group() == "?") or _TURNED_DOWN.search(sentence)):
+            continue
+        ids += re.findall(r"d-\d+", match.group(1), re.I)
+    return ids
+
+
+def _term_pattern(term: str) -> re.Pattern:
+    """The term as a whole token, ignoring case: `u1` does not match `u1x`."""
+    body = r"\s+".join(re.escape(part) for part in term.split())
+    return re.compile(rf"(?<![A-Za-z0-9_]){body}(?![A-Za-z0-9_])", re.I)
+
+
+def _superseding_id(log: list[dict], index: int) -> str | None:
+    """The latest later decision that names log[index] as superseded, if any."""
+    own = str(log[index].get("decision_id") or "")
+    if not own:
+        return None
+    by_field = log[index].get("superseded_by")
+    if by_field:
+        return str(by_field if isinstance(by_field, str) else by_field[-1])
+    for later in reversed(log[index + 1:]):
+        named = later.get("supersedes")
+        named = [named] if isinstance(named, str) else list(named or [])
+        for text in (later.get("value"), later.get("rationale")):
+            if isinstance(text, str):
+                named += _superseded_in(text)
+        if own.lower() in {str(n).lower() for n in named}:
+            return str(later.get("decision_id") or "") or None
+    return None
+
+
+def _rulings_naming(log: list[dict], terms: list[str]) -> list[dict]:
+    """Decisions whose text holds any term as a whole token, newest first (prop-001).
+
+    Each row: decision_id, date, source, value (full text), superseded_by (id or None).
+    The log is append-only, so newest first is the log reversed.
+    """
+    patterns = [_term_pattern(t) for t in terms if t and t.strip()]
+    rows = []
+    for index, record in enumerate(log):
+        if not isinstance(record, dict):
+            continue
+        text = _leaf_text(record)
+        if not any(p.search(text) for p in patterns):
+            continue
+        rows.append({
+            "decision_id": record.get("decision_id") or record.get("id") or "?",
+            "date": str(record.get("recorded_at") or record.get("timestamp") or "")[:10],
+            "source": record.get("source") or "-",
+            "value": str(record.get("value") or record.get("rationale") or ""),
+            "superseded_by": _superseding_id(log, index),
+        })
+    return rows[::-1]
 
 
 def _handoff_status(handoff: dict) -> str:

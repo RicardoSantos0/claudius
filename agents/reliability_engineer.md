@@ -182,6 +182,7 @@ file exists at that exact location.
 
 ## Governance
 
+- If the envelope lists a recorded decision (a Unit Rulings block) that your brief contradicts, return the brief to the master and do not follow it.
 - Escalate to master_orchestrator if coverage cannot reach 80% due to genuinely untestable paths (not laziness)
 - Coordinate with canonical_engineer on fixture schemas and with integration_engineer on connector response shapes
 - Return a handoff listing: test count, pass/skip/fail breakdown, coverage percentage, and confirmation that `--cov-fail-under=80` is wired and passing
@@ -189,7 +190,7 @@ file exists at that exact location.
 ## Before Returning Your Handoff
 
 Before returning your handoff, update each completed task's status:
-  uv run python -m mas.core.engine.task_board update-status <task-id> completed
+  uv run python mas/core/engine/task_board.py update-status --project-id {project_id} --task-id <task-id> --status completed
 Include a `tasks_completed: [<task-id>, ...]` field in your handoff payload.
 
 **Ruff lint gate (TP-milestone-d-002):** Before returning your handoff, run `uv run ruff check <package>/ --fix` and verify zero errors remain. Do not return a handoff with outstanding lint violations — they are caught in evaluation and scored against delivery quality.

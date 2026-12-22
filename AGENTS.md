@@ -200,3 +200,10 @@ parallel agents ran `git stash` and scrambled the working tree):**
 - **Do not parallelize a task that inherently touches git or needs whole-tree test runs.** Do it sequentially yourself. (This is the one case where the parallel default does NOT apply.)
 - **Scheduled/background agents (e.g. `session_scheduler`) must defer on a dirty tree they did not create.** The hazard is not only parallel sub-agents — a cron/RemoteTrigger run sharing the working tree can revert an interactive session's uncommitted work. Such agents run a `git status --porcelain` preflight and **abort** if non-gitignored changes exist; they never run `stash`/`reset`/`checkout`/`restore`/`clean`/`commit`. (Learned in proj-YYYYMMDD-NNN: a concurrent process reverted ~60 uncommitted files to HEAD mid-session.)
 - **Broad mechanical refactors** (e.g. converting many call sites): audit/classify first as a doc artifact, then change **one module at a time**, with a **green gate + commit per module** — durable and recoverable at every step, unlike a single big sweep.
+
+**Concurrent sessions and long fleets:**
+
+- Two interactive sessions may drive one project when each records its decisions before it implements, and exactly one of them runs git.
+- At resume, look for a live concurrent driver: recent `mas events`, `mas dispatches` without a receipt, uncommitted changes you did not make. If there is one, stop and ask the user.
+- Keep briefs and agent outputs in the project or delivery tree, never in a session scratchpad, because a restart empties it while agents still read from it.
+- Save the checkpoint before launching a fleet. Launch the most important work first and a few agents at a time, because one shared session limit stops all of them.

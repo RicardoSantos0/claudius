@@ -69,6 +69,17 @@ trust_tier_policy:
         cannot_interact_externally_unsupervised: true
         requires_master_oversight: true
 
+  # --- TRUST REVIEW (prop-20260727-001-019) ---
+  # A provisional agent that carries much of a project is reported for a review. The
+  # check reports only: it blocks nothing and changes no tier, because any tier change
+  # needs human approval. `mas status` and `mas_status` show it.
+  trust_review:
+    applies_to: "T3 agents, tier taken from the registry"
+    min_handoffs: 25            # due when an agent received MORE than this many handoffs
+    min_share: 0.20             # or MORE than this share of the project's handoffs ...
+    share_needs: "the evidence floor for handoffs of evaluation_policy.agent_evaluation (10 handoffs in the project)"
+    settled_by: "a decision whose related_to holds trust-review:<agent_id>"
+
   # --- PROMOTION RULES ---
   promotion:
     T3_to_T1:
