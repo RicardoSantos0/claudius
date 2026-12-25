@@ -94,10 +94,13 @@ project memory is synchronized by `mas close`: it preserves or creates
 
 ## MVP limitations
 
-This is an early public release (`v0.4.0`). Known limitations, deferred to later releases:
+This is an early public release (`v0.5.0`). What stays stable within 0.x, and how a stable command or file format may change, is in [docs/stability.md](docs/stability.md). Known limitations, deferred to later releases:
 
-- **Single-node, file + SQLite state.** No distributed/tiered state, no multi-user
-  deployment.
+- **Single-node, file + SQLite state.** One machine writes a project at a time; another takes
+  it over through `mas project handover` and `mas project import`. No multi-user deployment.
+- **PostgreSQL is untested live.** The adapter passes contract tests only.
+- **Memory by task recalls about half of what a person would brief.** On ten past handoffs it
+  carried 42 of 73 hand-briefed decisions; a brief should still name the rulings it depends on.
 - **No distributed tracing, dead-letter queues, or circuit breakers.** Resilience is
   basic (checkpoints + resume).
 - **Partial protocol support.** No full A2A; MCP/agent-to-agent interop is roadmap.
@@ -106,7 +109,8 @@ This is an early public release (`v0.4.0`). Known limitations, deferred to later
   currently pins ChromaDB below 1.x because GHSA-f4j7-r4q5-qw2c has no fixed
   ChromaDB 1.x release yet.
 - Autonomous `mas run` requires credentials for its selected catalog and is less
-  battle-tested than the manual workflow.
+  battle-tested than the manual workflow; it stops at intake until the intake fields are
+  recorded.
 
 ---
 
