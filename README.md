@@ -1,12 +1,31 @@
 # claudius
 
+When several AI agents share a project, a ruling made in one session often never reaches the agent that starts the next one; claudius records every ruling, handoff and approval in one governed project store and prints the rulings that apply in the next agent's prompt.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/ruling-clip-dark.svg">
+  <img alt="mas decide records ruling d-001 on unit ch3 of an invented project; mas prompt for the next agent prints it in the Unit Rulings block of its prompt" src="docs/media/ruling-clip-light.svg" width="900">
+</picture>
+
+## Try it
+
+```bash
+pip install git+https://github.com/RicardoSantos0/claudius.git && mas init-workspace
+mas init my-first-project        # prints the project id
+mas prompt <project-id>          # the first agent's prompt, for Claude Code, Codex or any LLM
+```
+
+Paste the agent's reply back with `mas ingest <project-id>`, and the next prompt follows. No API key is needed for this loop; [Quick Start](#quick-start) covers the clone, MCP and the autonomous `mas run`.
+
+---
+
 A provider-neutral **governed multi-agent delivery framework**: reusable agents, MAS
 workflow skills, policy files, templates, and a Python CLI/MCP server for project
 lifecycle, handoffs, shared state, evaluation, and phase-aware model routing. It
 coordinates 16 specialized AI agents across Claude Code, Codex, OpenCode, autonomous
 API providers, and paste-based manual loops.
 
-For advanced agent-tool users who want a structured, auditable multi-agent workflow —
+For advanced agent-tool users who want a structured, auditable multi-agent workflow,
 not a polished SaaS product. See [What's included / not included](#whats-included--not-included)
 and [MVP limitations](#mvp-limitations).
 
@@ -75,7 +94,7 @@ project memory is synchronized by `mas close`: it preserves or creates
 
 ## MVP limitations
 
-This is an early public release (`v0.2.0`). Known limitations, deferred to later releases:
+This is an early public release (`v0.4.0`). Known limitations, deferred to later releases:
 
 - **Single-node, file + SQLite state.** No distributed/tiered state, no multi-user
   deployment.
