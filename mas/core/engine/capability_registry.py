@@ -8,10 +8,12 @@ Capability Gap Certificates.
 import sys
 import json
 import argparse
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import yaml
 
@@ -25,6 +27,11 @@ STRONG_MATCH_THRESHOLD = 80.0   # >= 80: recommend reuse
 PARTIAL_MATCH_THRESHOLD = 50.0  # 50–79: recommend with parameterization note
 PARAMETERIZATION_THRESHOLD = 70.0
 
+# A registry or status read gives up on a locked store after this long and answers
+# from the files. A read takes milliseconds and a commit holds its lock about as
+# long, so this outlasts ordinary contention and leaves `mas status` inside 2 s.
+STORE_READ_TIMEOUT = 0.2
+
 # Bias against overusing broad generalists for specialized capability asks.
 GENERALIST_AGENT_IDS = {
     "master_orchestrator",
@@ -33,6 +40,50 @@ GENERALIST_AGENT_IDS = {
     "product_manager_agent",
     "inquirer_agent",
 }
+
+
+# ---------------------------------------------------------------------------
+# Reads that do not wait on a locked store
+# ---------------------------------------------------------------------------
+
+def _store_path() -> Path:
+    """The configured SQLite database; the local registry file on PostgreSQL."""
+    from core.db import DB_PATH
+    from core.engine.store_guard import configured_db_path
+
+    return configured_db_path() or DB_PATH
+
+
+def store_busy() -> bool:
+    """True when another writer keeps the store from being read within the timeout."""
+    path = _store_path()
+    if not path.is_file():
+        return False
+    try:
+        with closing(sqlite3.connect(path, timeout=STORE_READ_TIMEOUT)) as conn:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+    except sqlite3.OperationalError as exc:
+        return "locked" in str(exc) or "busy" in str(exc)
+    except sqlite3.Error:
+        return False
+    return False
+
+
+def read_for_status(project_id: str, load: Callable[[str], dict]) -> tuple[dict, Optional[dict]]:
+    """State and token usage for `mas status`; `load` is the surface's usual state reader.
+
+    On a busy store the state comes from shared_state.yaml and the usage is None.
+    A lock taken after the probe is still waited for.
+    """
+    from core.db import query_token_usage
+    from core.engine.shared_state_manager import SharedStateManager
+
+    if store_busy():
+        state_path = SharedStateManager(project_id).state_path
+        if state_path.is_file():
+            with open(state_path, encoding="utf-8") as f:
+                return yaml.safe_load(f), None
+    return load(project_id), query_token_usage(project_id)
 
 
 # ---------------------------------------------------------------------------
@@ -582,13 +633,16 @@ class CapabilityRegistry:
         if not self._use_default_registry:
             return []
         try:
-            from core.db import _get_connection, DB_PATH
+            path = _store_path()
+            if not path.is_file():
+                return []
             yaml_agents = {
                 a.get("agent_id"): a
                 for a in self.load_registry().get("registry", {}).get("agents", [])
                 if a.get("agent_id")
             }
-            with _get_connection(DB_PATH) as conn:
+            with closing(sqlite3.connect(path, timeout=STORE_READ_TIMEOUT)) as conn:
+                conn.row_factory = sqlite3.Row
                 rows = conn.execute(
                     "SELECT agent_id, name, tier, description, tools, status, last_score"
                     " FROM mas_agents WHERE status = 'active'"
@@ -688,9 +742,10 @@ class CapabilityRegistry:
         if conn is not None:
             return apply(conn)
         try:
-            from core.db import _get_connection, DB_PATH, init_db
-            init_db(DB_PATH)
-            with _get_connection(DB_PATH) as c:
+            from core.db import _get_connection, init_db
+            path = _store_path()
+            init_db(path)
+            with _get_connection(path) as c:
                 return apply(c)
         except Exception as exc:
             raise RuntimeError(f"DB sync failed: {exc}") from exc

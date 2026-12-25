@@ -36,6 +36,18 @@ _COMPRESSION_TOKEN_THRESHOLD = 2000
 SKILL_DELIVERY_KEY = "skill_delivery"
 SKILL_DELIVERY_INLINE = "inline"
 
+# The handoff a dispatch serves, when the caller knows it. Without it the memory section
+# takes the latest pending handoff addressed to the agent as the task.
+SERVED_HANDOFF_KEY = "served_handoff_id"
+
+# Events that only say the machinery ran. They are never injected as memory.
+HOUSEKEEPING_EVENTS = frozenset({
+    "output_lint", "handoff_accepted", "prompt_estimated", "dispatch_receipt",
+    "dispatch_fallback", "snapshots_cleaned", "shared_state_rebuilt", "skill_recommended",
+    "skill_requested", "skill_invoked", "skill_completed", "skill_skipped",
+    "skill_request_ignored", "standing_rules_indexed", "lessons_routed",
+})
+
 # The kind of dispatch a prompt is assembled for (IOP-27). The orchestration loop passes
 # it with every prompt, because what follows a skill_request depends on it:
 #   main          the master's turn: MAS acts on nothing in the response and runs the
@@ -810,7 +822,8 @@ class PromptAssembler:
         """Query mas_agents for template_path. Returns None on any error or miss."""
         try:
             from core.db import _get_connection, DB_PATH
-            with _get_connection(DB_PATH) as conn:
+            from core.engine.store_guard import configured_db_path
+            with _get_connection(configured_db_path() or DB_PATH) as conn:
                 row = conn.execute(
                     "SELECT template_path FROM mas_agents WHERE agent_id = ?",
                     (agent_id,),
@@ -1433,7 +1446,11 @@ class PromptAssembler:
         # from the same phase across projects, not just the most recent ones.
         project_id = state.get("core_identity", {}).get("project_id", "")
         memory_query = self._memory_query(state)
-        sqlite_ctx = self._sqlite_context(project_id, query=memory_query)
+        self._index_rules(project_id)
+        sqlite_ctx = (
+            self._memory_context(state, canonical_agent_id, extra_context or {})
+            or self._sqlite_context(project_id, query=memory_query)
+        )
         if sqlite_ctx:
             context["injected_recent_events"] = sqlite_ctx
 
@@ -1442,7 +1459,7 @@ class PromptAssembler:
             context.update({
                 key: value for key, value in extra_context.items()
                 if key not in (SKILL_DELIVERY_KEY, SKILL_REQUEST_KEY, DISPATCH_KIND_KEY,
-                               SKILL_REQUESTS_LEFT_KEY)
+                               SKILL_REQUESTS_LEFT_KEY, SERVED_HANDOFF_KEY)
             })
             if "injected_grounded_context" in extra_context:
                 context["injected_grounded_context"] = readable_grounded
@@ -1526,6 +1543,59 @@ class PromptAssembler:
             rules, f"projects/{project_id}/{standing_rules.REGISTER_RELATIVE.as_posix()}")
 
     @staticmethod
+    def _index_rules(project_id: str) -> None:
+        """Keep the store's copy of the rules and lessons current; never blocks a prompt."""
+        if not project_id:
+            return
+        try:
+            from core.engine import standing_rules
+            standing_rules.index_project(project_id, _project_dir(project_id))
+        except Exception as exc:
+            logger.warning("standing-rule indexing failed: %s", exc)
+
+    @staticmethod
+    def _memory_context(state: dict, agent_id: str, extra_context: dict) -> str:
+        """Memory chosen for this dispatch: decisions, close summaries, handoffs.
+
+        Consultants and the inquirer get none: they read only what the master gives them.
+        "" leaves the section to the event recall below. Never raises.
+        """
+        paths = _projection_paths(agent_id)
+        if not paths or paths == CONSULTANT_PROJECTION or agent_id == "inquirer_agent":
+            return ""
+        try:
+            from core.engine import readers, standing_rules
+            history = (state.get("workflow") or {}).get("handoff_history") or []
+            wanted = extra_context.get(SERVED_HANDOFF_KEY)
+            serving = next((
+                h for h in reversed(history)
+                if ((h.get("handoff_id") or h.get("id")) == wanted if wanted else
+                    (h.get("to_agent") or h.get("to")) == agent_id
+                    and readers._handoff_status(h) == "pending")), {})
+            project_id = state.get("core_identity", {}).get("project_id", "")
+            shown = str(extra_context.get(UNIT_RULINGS_KEY) or "")
+            searched = re.match(r"Searched for: (.+?)\. Newest first\.", shown)
+            if searched:
+                unit_terms = searched.group(1).split(", ")
+            else:
+                task = str(serving.get("task_description") or serving.get("task") or "")
+                units, _unit = _board_unit(project_id, "") if project_id else ([], None)
+                unit_terms = []
+                for unit in units:
+                    names = [str(unit.get("unit_id")), *(unit.get("aliases") or [])]
+                    if any(readers._term_pattern(n).search(task) for n in names):
+                        unit_terms += names
+            rule_ids = []
+            if project_id:
+                register = _project_dir(project_id) / standing_rules.REGISTER_RELATIVE
+                rule_ids = [r.id for r in standing_rules.rules_for_agent(
+                    standing_rules.load_register(register), agent_id)]
+            return readers._task_memory(state, agent_id, serving, unit_terms, rule_ids, shown)
+        except Exception as exc:
+            logger.warning("task memory failed; falling back to recent events: %s", exc)
+            return ""
+
+    @staticmethod
     def _memory_query(state: dict) -> str:
         """Build a bounded, project-specific FTS query for episodic recall."""
         ci = state.get("core_identity", {}) or {}
@@ -1561,6 +1631,8 @@ class PromptAssembler:
         for event in events:
             action = str(event.get("action_type") or "")
             intent = str(event.get("intent") or "").strip()
+            if action in HOUSEKEEPING_EVENTS:
+                continue
             if cross_project and action == "phase_transition":
                 try:
                     payload = json.loads(event.get("payload") or "{}")

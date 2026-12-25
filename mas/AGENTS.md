@@ -175,6 +175,8 @@ mas prompt  <project-id> [agent-id]   # Assemble agent prompt (manual surface mo
 # project with units serves a delivery agent without --unit, or has no standing-rule register (MCP: mas_prompt and
 # mas_prompt_envelope with unit, mentions).
 # A receipt is verified against the dispatch it names. Several pending handoffs for one agent need --handoff-id.
+# While a dispatch for that agent and handoff is open in the phase, mas prompt refuses and names it; --reissue
+# (MCP: mas_prompt_envelope reissue=true) supersedes it, and a later receipt naming it is refused.
 
 # Tests
 pytest mas/tests/                     # Full suite
@@ -238,7 +240,8 @@ steps to keep evaluation metrics meaningful:
   part), or states `--criteria-unchanged`. The refusal comes before anything is written, and
   `mas_decide` takes the same parameters. A decision appended without the command is still
   stored, with a missing source named in the field advisory, and `mas ingest` warns when it
-  drops a refused decision.
+  drops a refused decision. When `--supersedes-acceptance` names none of the criteria the
+  related tasks cite, or the task board cannot be read, the decision is recorded with a warning.
 
 **After delivery — mark acceptance criteria met:**
   ```python
@@ -284,7 +287,10 @@ Each phase transition requires the current phase's artifact contract to pass.
 Standard-mode execution additionally requires a populated canonical task board.
 When `mas ingest` applies a valid transition, it snapshots the departing phase,
 updates `workflow.completed_phases`, and records one typed `phase_transition`
-event. Do not duplicate these mutations by hand.
+event. Do not duplicate these mutations by hand. Every engine write that changes
+`current_phase` (ingest, the autonomous loop, close, reopen) records its `phase_transition`
+event itself; on a migrated project the phase and the event commit in one transaction, and a
+failed commit changes neither.
 
 `task:complete` closes one handoff and leaves the phase where it is, because the
 parser maps it to `wait`. A phase advances only on `phase:complete`, on a named
@@ -297,6 +303,17 @@ reported. Any other status resolves to `wait`, and `output_lint` reports it.
 A lite project leaves intake the same way: the master orchestrator writes the
 collapsed intake and specification, then ingests as `master_orchestrator` with
 `s: "phase:complete"`.
+
+**Intake gate.** No project leaves intake, or closes from it, while a required field is missing.
+Standard projects need `project_goal`, `problem_statement`, `scope_inclusions`,
+`scope_exclusions`, `constraints`, `success_criteria`, `expected_outputs`, `house_conventions`,
+`artifact_stated_rules`, `shared_artifact_coupling`, `hard_budget` and `must_not_change`. Lite
+projects need `problem_statement`, `scope_inclusions` (or `scope.files_to_change`),
+`scope_exclusions`, `success_criteria` and `constraints`. A field counts in
+`project_definition`, in `project_definition.clarified_specification` or in
+`intake/clarified_spec.yaml`. An explicit `none` passes for `scope_exclusions`, `constraints`
+and the last five standard fields. `mas close --force --decision <id>` closes past the gate and
+records the missing fields.
 
 ### Handoff ledger (prop-002)
 
@@ -313,6 +330,15 @@ than the latest decision. `mas pending <project> --expire-older-than <days>`
 (MCP: `mas_pending` `expire_older_than_days`) sets `expired` with a reason and
 prints each handoff it touched; it never changes accepted or completed ones.
 
+A receipt that does not verify (mismatched, replayed, unmatched or superseded) stops the
+whole ingest before any write, whatever the reply asks for. The dispatch it named stays
+open, so ingest again with the right dispatch id, provider and model. A dispatch is open
+until a receipt consumes it, a handoff records it or a reissue supersedes it. A dispatch that
+`mas run` selected (stored as `enforced`) is never open, because the engine makes that call
+itself and no receipt follows. `mas resume --show-prompt` refuses like `mas prompt` while a
+dispatch is open, and the dispatch guard does not accept a superseded id. `mas registry seed`
+and `list` use the configured database.
+
 ### Checkpoint notes, snapshots, trust review and owners (release 3)
 
 `CHECKPOINT.md` keeps the text between `<!-- session-notes:start -->` and
@@ -328,7 +354,12 @@ with more than 20% of them once the project has 10. A decision whose `related_to
 
 `mas sync` prints a skip line for each project that another machine owns or that waits
 for an owner. `mas doctor` prints this machine's id and the owner counts, and
-`mas doctor <id>` prints that project's owner.
+`mas doctor <id>` prints that project's owner. `mas status` answers from the project files
+within a second when another process holds the store, and prints tokens as unavailable.
+
+`mas reopen <project> --phase execution` (MCP: `mas_reopen`) applies the plan approval gate
+to a standard project and refuses with its reasons; approve the plan with `mas approve-plan`
+first. Lite projects and other phases reopen as before.
 
 ### Parent-side work and approvals (prop-003)
 
@@ -349,6 +380,12 @@ replace that decision. A sha may be short, from 7 characters. The review records
 results on the unit with `uv run python -m mas.core.engine.task_board add-finding`,
 `close-finding` and `set-reviewed-commit` (MCP: `mas_add_finding`,
 `mas_close_finding`, `mas_set_reviewed_commit`).
+
+After `mas release-check` passes, or a decision orders the release over its refusal, run the
+`release-verification` skill: it freezes the source before integration, compares numbers
+within stated tolerances afterwards, proves a prose-only pass left the code unchanged, checks
+that the released bytes equal the approved variant, and writes
+`release/<decision-id>/release_manifest.json` and `FINAL_VERIFICATION.md`.
 
 ### Surface parity and the loaded-version guard (prop-028)
 
@@ -406,6 +443,35 @@ verifying first avoided writing tests for failures that no longer existed.
 
 ---
 
+
+### Memory by task (release 4)
+
+Prompt assembly chooses memory by the dispatch: the serving handoff, its unit and the rules in
+scope. Decisions come first, then close summaries and routed lessons of the project family,
+then earlier handoffs, within about 1,200 tokens; housekeeping events are never injected, and
+consultants and the inquirer get no task memory. Standing rules (`governance/standing_rules.yaml`,
+still the edited source) and the lessons routed at close (`memory_routing.yaml`) are indexed as
+events when a prompt is assembled and at close, so the MCP tool `mas_query` finds a rule by its
+decision id. Assembling a prompt can therefore write those index events.
+
+### Delivery pointer and reliability verdicts (release 4)
+
+`mas close` records each delivery tree (`project_definition.governed_paths`, and `target_area`
+when it is a directory) in `PROJECT_SUMMARY.md` and in the `project_closed` event: repository
+root, HEAD, whether the tree was clean, and the sha256 of the committed governance and
+release-manifest files. A path that is not a git repository is recorded as such and does not
+stop the close.
+
+A `reliability_engineer` reply carries `verdict` (`pass` or `fail`), `defects`, `rechecked` and
+`kit` in its wire block, and `mas ingest` warns when the verdict is missing. The evaluation
+report counts the verdicts from the handoffs. Parallel rounds start from
+`mas/templates/round_kit/`.
+
+When `evaluation/PROCESS_FINDINGS.yaml` exists, `training_engine.py analyze` (MCP:
+`mas_analyze_training`) proposes one candidate per went_badly finding of medium or higher
+severity and marks it systemic when the same component recurs elsewhere; candidates from
+scores are labelled `score-only`, and a score measured before a rejection that names its fix
+is not proposed again.
 ## Agent Network
 
 The diagram below shows the current live network used by orchestration, delivery,

@@ -129,11 +129,11 @@ SKILL_ACCESS: dict[str, list[str]] = {
     ],
     "integration_engineer": [
         "mas-examine", "graphify", "mas-logwork", "vanity-engineering-review",
-        "find-skills",
+        "release-verification", "find-skills",
     ],
     "reliability_engineer": [
         "mas-examine", "graphify", "mas-logwork", "vanity-engineering-review",
-        "find-skills",
+        "release-verification", "find-skills",
     ],
     "ml_engineer": [
         "mas-examine", "graphify", "mas-logwork", "vanity-engineering-review",

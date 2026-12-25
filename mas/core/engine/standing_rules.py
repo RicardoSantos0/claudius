@@ -10,7 +10,10 @@ entry that points at a contract or style document also carries ``path`` and
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+import json
+import sqlite3
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import yaml
@@ -19,6 +22,12 @@ REGISTER_RELATIVE = Path("governance") / "standing_rules.yaml"
 MAX_TEXT = 200
 BLOCK_CAP = 4000
 _STATUSES = ("active", "retired")
+
+# The store's copy of the rules and routed lessons (prop-012-a1, d-004): one event per rule
+# set (the rules one decision set) and per routed lesson, so a search for a rule id or a
+# decision id finds it on every surface. The YAML files stay the edited source.
+RULES_EVENT = "standing_rules_indexed"
+LESSON_EVENT = "lessons_routed"
 
 
 class StandingRulesError(ValueError):
@@ -135,3 +144,73 @@ def render_block(rules: list[Rule], register_path: str, cap: int = BLOCK_CAP) ->
         out += (f"\n- {len(rest)} more rules, ids only (text in {register_path}): "
                 + ", ".join(r.id for r in rest))
     return out
+
+
+def best_matches(texts: list[str], terms: list[str]) -> list[int]:
+    """Indexes of the texts holding any term, best first (FTS5 rank, in memory)."""
+    if not texts or not terms:
+        return []
+    match = " OR ".join('"' + t.replace('"', "") + '"' for t in terms)
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE VIRTUAL TABLE t USING fts5(x)")
+        conn.executemany("INSERT INTO t(rowid, x) VALUES (?, ?)", enumerate(texts))
+        return [r[0] for r in conn.execute(
+            "SELECT rowid FROM t WHERE t MATCH ? ORDER BY rank", (match,))]
+    finally:
+        conn.close()
+
+
+def _routed_lessons(project_dir: Path) -> list[dict]:
+    """The routed entries of memory_routing.yaml; a lesson that stays local is not one."""
+    for path in (project_dir / "memory_routing.yaml",
+                 project_dir / "governance" / "memory_routing.yaml"):
+        if path.is_file():
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+            entries = data.get("routing") if isinstance(data, dict) else None
+            return [e for e in entries or [] if isinstance(e, dict) and e.get("lesson")
+                    and e.get("home") != "stays_local"]
+    return []
+
+
+def _digest(value) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def index_project(project_id: str, project_dir: Path) -> int:
+    """Record each new or changed rule set and routed lesson; returns how many."""
+    from core.db import append_event, query_events
+
+    sets: dict[str, list[Rule]] = {}
+    for rule in load_register(project_dir / REGISTER_RELATIVE):
+        sets.setdefault(rule.id.split("/")[0], []).append(rule)
+    records = []
+    for key, rules in sets.items():
+        text = "; ".join(f"{r.id} [{r.status}] {r.text}" for r in rules)
+        records.append((RULES_EVENT, key, f"Standing rule set {key}: {text}",
+                        {"rules": [asdict(r) for r in rules]}))
+    for entry in _routed_lessons(project_dir):
+        records.append((LESSON_EVENT, _digest(entry),
+                        f"Routed lesson ({entry.get('home')} {entry.get('ref')}): "
+                        f"{entry['lesson']}", {"entry": entry}))
+    if not records:
+        return 0
+
+    recorded: dict[tuple[str, str], str] = {}  # newest first, so the first digest wins
+    for action in (RULES_EVENT, LESSON_EVENT):
+        for row in query_events(project_id, action_type=action, limit=100000):
+            payload = row["payload"]
+            payload = payload if isinstance(payload, dict) else json.loads(payload)
+            inputs = payload["params"]["inputs"]
+            recorded.setdefault((action, inputs["key"]), inputs["digest"])
+    added = 0
+    for action, key, intent, body in records:
+        digest = _digest(body)
+        if recorded.get((action, key)) == digest:
+            continue
+        body = json.loads(json.dumps(body, default=str))  # YAML dates become text
+        append_event(project_id, "master_orchestrator", action, intent,
+                     payload={"key": key, "digest": digest, **body})
+        added += 1
+    return added

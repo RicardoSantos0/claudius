@@ -219,7 +219,7 @@ A project open longer than 60 days, or past 150 handoffs, with no evaluation rec
 
 ### Unit-Based Projects (prop-011)
 
-A project that delivers repeated units (weeks, chapters, releases) keeps its phase at execution while the units move. Each unit is a task-board row with a stage (authoring, reliability_review, instructor_review, approved, released) and the decision id of each stage change; `mas status` and `CHECKPOINT.md` print the unit table. Review and evaluation are entered once, at the end. The planner names one template unit, and no later unit's task starts before the template is approved unless a decision id records the exception. Record that decision before passing its id to `update-status`. Before a unit is released, run `mas release-check <project> --unit <id> --commit <sha>` and give its output to whoever orders the release.
+A project that delivers repeated units (weeks, chapters, releases) keeps its phase at execution while the units move. Each unit is a task-board row with a stage (authoring, reliability_review, instructor_review, approved, released) and the decision id of each stage change; `mas status` and `CHECKPOINT.md` print the unit table. Review and evaluation are entered once, at the end. The planner names one template unit, and no later unit's task starts before the template is approved unless a decision id records the exception. Record that decision before passing its id to `update-status`. Before a unit is released, run `mas release-check <project> --unit <id> --commit <sha>` and give its output to whoever orders the release. Then verify the release with the `release-verification` skill and commit its `release/<decision-id>/` records with the release.
 
 ### Pre-Snapshot OQ Closure Check (TP-milestone-c-002 — executable enforcement of `decision_log_gate`)
 
@@ -432,6 +432,9 @@ Then verify: use Glob to confirm `mas/projects/{project_id}/shared_state.yaml` e
 Create handoff to Scribe to initialize project folder. Do not proceed until Scribe confirms and `intake/original_brief.md` exists on disk.
 
 **Step 4 — Route by scope:**
+
+Before a project leaves intake, record its gate fields in `project_definition` or `intake/clarified_spec.yaml` (`mas/AGENTS.md`, Intake gate); filling the lite template inline records nothing.
+
 - **Full workflow:** Create handoff to Inquirer with the raw brief → continue through all 9 phases
 - **Lite workflow:** Fill `mas/templates/lite_project_template.yaml` inline → write `planning/product_plan.yaml` → record why consultation is skipped or run a lightweight pre-planning consultation if risk/ambiguity warrants it → write `planning/execution_plan.yaml` → dispatch delivery agent → write `evaluation/project_evaluation.yaml` → run evaluation consultation unless explicitly skipped with rationale → Scribe close
 
@@ -503,6 +506,10 @@ Each `dec` entry supports:
 
 ## Execution Mode: Claude Code (Claude Pro — no API credits required)
 
+Set `project_definition.governed_paths` to each delivery tree before the close, so that the
+close records its commit. For a parallel round, copy `mas/templates/round_kit/` to
+`mas/projects/<id>/execution/rounds/<name>/`.
+
 When invoked directly through Claude Code rather than live `mas run`, do manual orchestration. Use `uv run mas prompt` to assemble the next agent prompt, then invoke that agent in Claude Code. This mode does not require an Anthropic API key.
 
 **Pattern for each delegation:**
@@ -520,6 +527,9 @@ When invoked directly through Claude Code rather than live `mas run`, do manual 
 5. Apply the wire response through `mas ingest` with `--dispatch-id`,
    `--reported-provider`, `--reported-model`, and `--verification-source`.
    Do not mutate state directly in place of ingestion.
+   A wrong receipt writes nothing: correct the id, provider or model and ingest again. If
+   `mas prompt` reports an open dispatch, run the agent under that id; use `--reissue` only
+   when that run is abandoned.
 6. Never launch a roster agent through a client agent tool (for example the
    Claude Code Agent tool) without an engine dispatch. Run
    `uv run mas prompt <project> <agent> --surface <surface> --json`, send the

@@ -75,6 +75,16 @@ ARTIFACT_FIELDS = [
 
 QUALITY_THRESHOLD = 0.85
 
+# Intake gate (prop-013 item 3, d-002, d-006): no project leaves or closes from
+# intake while one of these is missing. Lite mode has its own, shorter list.
+GATE_FIELDS = {
+    "standard": REQUIRED_FIELDS + ARTIFACT_FIELDS,
+    "lite": ["problem_statement", "scope_inclusions", "scope_exclusions",
+             "success_criteria", "constraints"],
+}
+# Fields for which an explicit "none" is an answer.
+NONE_ANSWERS = {"scope_exclusions", "constraints", *ARTIFACT_FIELDS}
+
 
 @dataclass
 class CompletenessResult:
@@ -108,6 +118,50 @@ def _extract_field(spec: dict, field_name: str) -> Any:
     if field_name == "scope_exclusions":
         return spec.get("scope", {}).get("exclusions")
     return spec.get(field_name)
+
+
+def _stated(value: Any) -> list[str]:
+    """The non-blank items of a value, however nested."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        return [item for part in value for item in _stated(part)]
+    text = "" if value is None else str(value).strip()
+    return [text] if text else []
+
+
+def _records(spec: dict, name: str, mode: str) -> bool:
+    values = [spec.get(name)]
+    if name.startswith("scope_") and isinstance(spec.get("scope"), dict):
+        values.append(spec["scope"].get(name[len("scope_"):]))
+        if mode == "lite" and name == "scope_inclusions":
+            values.append(spec["scope"].get("files_to_change"))
+    for value in values:
+        items = _stated(value)
+        if items and (name in NONE_ANSWERS
+                      or any(item.rstrip(".").lower() != "none" for item in items)):
+            return True
+    return False
+
+
+def missing_intake_fields(mode: str, shared_state: dict, project_dir: Path) -> list[str]:
+    """Gate fields that neither shared state nor intake/clarified_spec.yaml records.
+
+    A file that cannot be read records nothing.
+    """
+    definition = shared_state.get("project_definition") or {}
+    try:
+        text = (project_dir / "intake" / "clarified_spec.yaml").read_text(encoding="utf-8")
+        document = yaml.safe_load(text)
+    except (OSError, UnicodeError, yaml.YAMLError):
+        document = None
+    specs = [definition, definition.get("clarified_specification"), document]
+    if isinstance(document, dict):
+        specs += [document.get("specification"), document.get("clarified_specification")]
+    specs = [spec for spec in specs if isinstance(spec, dict)]
+    mode = "lite" if mode == "lite" else "standard"
+    return [name for name in GATE_FIELDS[mode]
+            if not any(_records(spec, name, mode) for spec in specs)]
 
 
 class IntakeChecker:

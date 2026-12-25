@@ -16,6 +16,8 @@ Commands
 
 import re
 import os
+import hashlib
+import subprocess
 import sys
 import json
 import logging
@@ -216,6 +218,16 @@ def _serving_handoff(project_id: str, agent_id: str, explicit: str | None = None
         raise click.ClickException(str(exc)) from exc
 
 
+def _open_dispatch_ids(
+    project_id: str, agent_id: str, phase: str, served_handoff_id: str | None
+) -> list[str]:
+    from core.engine.agent_ids import normalize_agent_id
+    from core.engine.dispatch_lookup import open_dispatches
+
+    agent = normalize_agent_id(agent_id) or agent_id
+    return open_dispatches(project_id, agent, phase, served_handoff_id)
+
+
 def _stale_block_lines(state: dict) -> list[str]:
     from core.engine.lifecycle_guard import (
         format_stale_delegation_block,
@@ -329,7 +341,7 @@ class _MasGroup(click.Group):
 
 
 @click.group(cls=_MasGroup)
-@click.version_option("0.4.0", prog_name="mas")
+@click.version_option("0.5.0", prog_name="mas")
 def main():
     """Governed Multi-Agent Delivery System."""
 
@@ -1185,6 +1197,12 @@ def resume(project_id: str, show_prompt: bool):
     click.echo(f"\nNext action: invoke {next_agent}.")
 
     if show_prompt:
+        phase = state.get("core_identity", {}).get("current_phase", "")
+        open_ids = _open_dispatch_ids(project_id, next_agent, phase, None)
+        if open_ids:
+            from core.engine.dispatch_lookup import open_dispatch_refusal
+            raise click.ClickException(open_dispatch_refusal(next_agent, open_ids).replace(
+                "--reissue", f"`mas prompt {project_id} {next_agent} --reissue`"))
         assembled_result = _assemble_prompt(
             project_id, next_agent, state, True
         )
@@ -1194,7 +1212,6 @@ def resume(project_id: str, show_prompt: bool):
             assembled, prompt_metadata = assembled_result, {}
         from core.engine.execution_profile_router import ExecutionProfileRouter
         router = ExecutionProfileRouter()
-        phase = state.get("core_identity", {}).get("current_phase", "")
         selection = router.resolve(
             next_agent,
             phase,
@@ -1253,7 +1270,10 @@ def status(project_id: str):
     Example: mas status proj-YYYYMMDD-NNN
     """
     _require_project(project_id)
-    state = _load_state(project_id)
+    from core.engine.capability_registry import read_for_status
+    state, usage = read_for_status(project_id, _load_state)
+    store_was_busy = usage is None
+    usage = usage or {}
 
     ci = state.get("core_identity", {})
     wf = state.get("workflow", {})
@@ -1271,8 +1291,6 @@ def status(project_id: str):
 
     mode_tag = " [lite]" if proj_mode == "lite" else ""
     # Token usage summary (D1/D3)
-    from core.db import query_token_usage
-    usage = query_token_usage(project_id)
     calls     = usage.get("calls", 0)
     total_tok = usage.get("total", 0)
     try:
@@ -1301,7 +1319,8 @@ def status(project_id: str):
 
     if calls > 0:
         click.echo(f"Agent calls      : {calls}")
-    click.echo(f"Tokens (total)   : {total_tok:,}")
+    total_label = "unavailable (store busy)" if store_was_busy else f"{total_tok:,}"
+    click.echo(f"Tokens (total)   : {total_label}")
     if usage.get("cached_input_tokens") or usage.get("cache_creation_input_tokens"):
         click.echo(
             f"Uncached input   : {usage.get('derived_uncached_input_tokens', 0):,} (derived)"
@@ -1833,6 +1852,119 @@ def _render_project_summary(state: dict, project_id: str, closed_at: str) -> str
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _delivery_git(folder: Path, *args: str, stdin: bytes | None = None) -> bytes | None:
+    """Read-only git in a delivery tree; None when git cannot answer there."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    try:
+        return subprocess.run(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
+            cwd=folder, input=stdin, env=env, capture_output=True, timeout=60, check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _is_record_file(path: str) -> bool:
+    """A governance file, or a release manifest."""
+    *folders, name = path.lower().split("/")
+    return "governance" in folders or ("manifest" in name and "release" in path.lower())
+
+
+def _delivery_manifest(folder: Path) -> list[dict] | None:
+    """sha256 of the committed bytes of each record file HEAD holds under `folder`."""
+    listing = _delivery_git(folder, "ls-tree", "-r", "-z", "--full-name", "HEAD")
+    if listing is None:
+        return None
+    entries = []
+    for line in listing.decode("utf-8", "replace").split("\0"):
+        if line:
+            meta, path = line.split("\t", 1)
+            _, kind, sha = meta.split()
+            if kind == "blob" and _is_record_file(path):
+                entries.append((path, sha))
+    blobs = _delivery_git(folder, "cat-file", "--batch",
+                          stdin="".join(f"{sha}\n" for _, sha in entries).encode())
+    if blobs is None:
+        return None
+    manifest, at = [], 0
+    for path, _ in entries:
+        start = blobs.index(b"\n", at) + 1
+        size = int(blobs[at:start].split()[2])
+        manifest.append({"path": path,
+                         "sha256": hashlib.sha256(blobs[start:start + size]).hexdigest()})
+        at = start + size + 1
+    return manifest
+
+
+def _delivery_tree(path: str) -> dict:
+    folder = Path(path)
+    # None too for a path that is missing or is a file: git cannot run there.
+    top = _delivery_git(folder, "rev-parse", "--show-toplevel")
+    if top is None:
+        return {"path": path, "repository": False}
+    head = _delivery_git(folder, "rev-parse", "--verify", "HEAD")
+    status = _delivery_git(folder, "status", "--porcelain", "--", ".")
+    return {
+        "path": path,
+        "repository": True,
+        "root": top.decode("utf-8", "replace").strip(),
+        "commit": head.decode().strip() if head else None,
+        "clean": None if status is None else not status.strip(),
+        "manifest": _delivery_manifest(folder) if head else [],
+    }
+
+
+_TREES_START = "<!-- delivery-trees recorded by mas close -->"
+_TREES_END = "<!-- /delivery-trees -->"
+# Whole lines and the heading, so a summary that only quotes a marker is left alone.
+_TREES_SECTION = re.compile(
+    rf"^{_TREES_START}\r?\n## Delivery trees\r?\n.*?^{_TREES_END}(?=\r?$)", re.M | re.S)
+
+
+def _record_delivery_trees(summary_path: Path, state: dict, closed_at: str,
+                           already_closed: bool) -> list[dict]:
+    """Write the commit each delivery tree was closed at into the summary (prop-015).
+
+    The trees are `governed_paths`, plus `target_area` when it is a directory (it is
+    otherwise a family label). Closing a closed project again keeps the first record.
+    """
+    text = summary_path.read_bytes().decode("utf-8")
+    found = list(_TREES_SECTION.finditer(text))
+    if found and already_closed:
+        return []
+    definition = state.get("project_definition") or {}
+    paths = [str(p) for p in definition.get("governed_paths") or [] if p]
+    area = str(definition.get("target_area") or "")
+    if area and area not in paths and Path(area).is_dir():
+        paths.append(area)
+    trees = [_delivery_tree(p) for p in paths]
+    if not trees:
+        return []
+    lines = [_TREES_START, "## Delivery trees", "", f"Recorded at {closed_at}."]
+    for tree in trees:
+        lines += ["", f"- path: {tree['path']}"]
+        if not tree["repository"]:
+            lines.append("  - not a git repository")
+            continue
+        clean = {True: "yes", False: "no", None: "unknown"}[tree["clean"]]
+        lines += [f"  - root: {tree['root']}",
+                  f"  - commit: {tree['commit'] or 'none'}",
+                  f"  - clean: {clean}"]
+        if tree["manifest"] is None:
+            lines.append("  - manifest: unreadable")
+        lines += [f"  - {f['sha256']}  {f['path']}" for f in tree["manifest"] or []]
+    lines.append(_TREES_END)
+    eol = "\r\n" if "\r\n" in text else "\n"
+    section = eol.join(lines)
+    if found:
+        text = text[:found[-1].start()] + section + text[found[-1].end():]
+    else:
+        text += ("" if text.endswith("\n") else eol) + eol + section + eol
+    summary_path.write_bytes(text.encode("utf-8"))
+    return trees
+
+
 @main.command()
 @click.argument("project_id")
 @click.option("--preflight-only", is_flag=True, default=False,
@@ -1845,8 +1977,14 @@ def close(project_id: str, preflight_only: bool, force: bool, decision_id: str |
     """Finalize a project and sync its provider-neutral memory summary.
 
     The preflight (pending handoffs, old open questions, released units without
-    an approvals row, memory_routing.yaml, repair debt) must be clear, or
+    an approvals row, memory_routing.yaml, repair debt, and the required intake
+    fields of a project still in intake) must be clear, or
     --force --decision <id> records why it was not.
+
+    For each delivery tree (governed_paths, and target_area when it is a directory)
+    the summary and the project_closed event record the repository root, HEAD,
+    whether the tree was clean, and the sha256 of its governance and release
+    manifest files as committed.
 
     Example: mas close proj-YYYYMMDD-NNN-mas-run-fixes-db-consolidation
     """
@@ -1872,6 +2010,8 @@ def close(project_id: str, preflight_only: bool, force: bool, decision_id: str |
     findings = []
     if preflight_only or current_status != "closed":
         findings = run_preflight(project_id, state, project_dir, Path(_get_projects_dir()))
+        from core.engine.lifecycle_guard import intake_close_findings
+        findings += intake_close_findings(state, project_dir)
     blocking = [f for f in findings if f.blocking]
     if preflight_only:
         for f in findings:
@@ -1891,18 +2031,6 @@ def close(project_id: str, preflight_only: bool, force: bool, decision_id: str |
             click.echo(f"[error] Cannot close project with {f.detail}. {f.hint}", err=True)
         click.echo("Close past these with --force --decision <decision id>.", err=True)
         sys.exit(1)
-    if forced:
-        from core.engine.event_recorder import EventRecorder
-        EventRecorder().record_simple(
-            project_id=project_id, actor="master_orchestrator", action_type="close_forced",
-            intent=f"Close forced past the preflight under {decision_id}",
-            phase=current_phase,
-            payload={"decision_id": decision_id,
-                     "findings": [{"condition": f.condition, "detail": f.detail}
-                                  for f in blocking]},
-        )
-        click.echo(f"[warn] Closing past {len(blocking)} finding(s) under {decision_id}.", err=True)
-
     if current_status != "closed":
         try:
             from core.engine.lifecycle_guard import check_standard_handoff_trace
@@ -1920,19 +2048,34 @@ def close(project_id: str, preflight_only: bool, force: bool, decision_id: str |
         except Exception as exc:
             click.echo(f"[warn] Pre-close trace check failed: {exc}", err=True)
 
-    departed = False
+    if forced:
+        from core.engine.event_recorder import EventRecorder
+        EventRecorder().record_simple(
+            project_id=project_id, actor="master_orchestrator", action_type="close_forced",
+            intent=f"Close forced past the preflight under {decision_id}",
+            phase=current_phase,
+            payload={"decision_id": decision_id,
+                     "findings": [{"condition": f.condition, "detail": f.detail}
+                                  for f in blocking]},
+        )
+        click.echo(f"[warn] Closing past {len(blocking)} finding(s) under {decision_id}.", err=True)
+
     if current_status == "closed":
         click.echo("[info] Project is already closed — ensuring final artifacts and cleanup.")
     else:
-        departed = current_phase not in ("closed", "")
         sm.snapshot(current_phase or "pre-close")
+        # The phase moves first: if it cannot be committed, nothing has changed.
+        if current_phase not in ("closed", ""):
+            moved = sm.write("master_orchestrator", "core_identity", "current_phase", "closed",
+                             transition={"source": "close"})
+            if not moved:
+                click.echo(f"[error] {moved.guidance or moved.reason}", err=True)
+                sys.exit(1)
+            sm.system_append("workflow", "completed_phases", current_phase)
         closed = sm.write("master_orchestrator", "core_identity", "status", "closed")
         if not closed:
             click.echo(f"[error] {closed.guidance or closed.reason}", err=True)
             sys.exit(1)
-        if current_phase not in ("closed", ""):
-            sm.write("master_orchestrator", "core_identity", "current_phase", "closed")
-            sm.system_append("workflow", "completed_phases", current_phase)
         click.echo("[ok] Project closed.")
 
     # Reload state after writes and preserve final human/readable artifacts.
@@ -1976,15 +2119,27 @@ def close(project_id: str, preflight_only: bool, force: bool, decision_id: str |
     # by Claude, Codex, OpenCode, Copilot, and every other MAS surface.
     summary_path = sm.project_dir / "PROJECT_SUMMARY.md"
     summary_text = ""
+    trees: list[dict] = []
     try:
-        if summary_path.exists():
-            summary_text = summary_path.read_text(encoding="utf-8")
-        else:
-            summary_text = _render_project_summary(state, project_id, closed_at)
-            summary_path.write_text(summary_text, encoding="utf-8")
+        if not summary_path.exists():
+            summary_path.write_text(
+                _render_project_summary(state, project_id, closed_at), encoding="utf-8")
+        trees = _record_delivery_trees(
+            summary_path, state, closed_at, current_status == "closed")
+    except Exception as exc:
+        click.echo(f"[warn] Project summary not written or delivery trees not recorded: {exc}",
+                   err=True)
+    # Its own step: a failure above must not empty the summary in the project_closed event.
+    try:
+        summary_text = summary_path.read_text(encoding="utf-8")
         click.echo(f"[ok] Shared memory summary: {summary_path}")
     except Exception as exc:
         click.echo(f"[warn] Shared memory summary sync failed: {exc}", err=True)
+    try:
+        from core.engine import standing_rules
+        standing_rules.index_project(project_id, sm.project_dir)
+    except Exception as exc:
+        click.echo(f"[warn] standing rules and routed lessons not indexed: {exc}", err=True)
 
     # imp-002: surface task-board drift — warn (do not block) when tasks remain
     # in a non-terminal state at close, so evaluation metrics stay honest.
@@ -2056,22 +2211,15 @@ def close(project_id: str, preflight_only: bool, force: bool, decision_id: str |
                 "final_state_path": str(sm.project_dir / "final_shared_state.yaml"),
                 "project_summary_path": str(summary_path),
                 "project_summary": summary_text,
+                **({"delivery_trees": trees} if trees else {}),
             },
-        )
-        er.record_simple(
-            project_id=project_id,
-            actor="master_orchestrator",
-            action_type="phase_transition",
-            intent="Project transitioned to closed status",
-            phase="closed",
-            payload={"from_phase": current_phase} if departed else {},
         )
     except Exception as exc:
         click.echo(f"[warn] Post-close event recording failed: {exc}", err=True)
 
     try:
-        from core.utils.registry_seed import seed
-        seed()
+        from core.utils.registry_seed import default_db_path, seed
+        seed(db_path=default_db_path())
         click.echo("[ok] DB registry re-seeded.")
     except Exception as exc:
         logger.debug("registry re-seed failed (best-effort; close not blocked): %s", exc)
@@ -3028,6 +3176,7 @@ def reopen(project_id: str, phase: str, reason: str):
     """Reopen a closed project for additional work.
 
     Sets status back to 'active' and current_phase to the specified phase.
+    A standard project reopens into execution only on an approved plan.
     Use with care — reopened projects lose their closed audit trail integrity.
 
     Example: mas reopen proj-YYYYMMDD-NNN
@@ -3044,8 +3193,26 @@ def reopen(project_id: str, phase: str, reason: str):
         click.echo(f"[warn] Project is not closed (status={current_status}). No change made.")
         return
 
-    sm.write("master_orchestrator", "core_identity", "status", "active")
-    sm.write("master_orchestrator", "core_identity", "current_phase", phase)
+    if phase == "execution":
+        from core.engine.lifecycle_guard import check_plan_approval
+
+        mode = state.get("workflow", {}).get("mode", "standard")
+        gate = check_plan_approval(sm.project_dir, mode, state)
+        if gate.blocked:
+            for violation in gate.violations:
+                click.echo(f"[error] reopen blocked: {violation['invariant']}: "
+                           f"{violation['detail']}", err=True)
+            sys.exit(1)
+
+    moved = sm.write("master_orchestrator", "core_identity", "current_phase", phase,
+                     transition={"source": "reopen", "reason": reason})
+    if not moved:
+        click.echo(f"[error] {moved.guidance or moved.reason}", err=True)
+        sys.exit(1)
+    active = sm.write("master_orchestrator", "core_identity", "status", "active")
+    if not active:
+        click.echo(f"[error] {active.guidance or active.reason}", err=True)
+        sys.exit(1)
 
     try:
         from core.engine.event_recorder import EventRecorder
@@ -3571,6 +3738,11 @@ def run(
     help="Another id whose decisions the unit block should list (a test row, an "
          "exemption); repeat as needed. Needs --unit.",
 )
+@click.option(
+    "--reissue",
+    is_flag=True,
+    help="Replace the open dispatch of this agent and handoff: its receipt is then refused.",
+)
 def prompt(
     project_id: str,
     agent_id: str | None,
@@ -3588,6 +3760,7 @@ def prompt(
     handoff_id: str | None,
     unit_id: str | None,
     mentions: tuple[str, ...],
+    reissue: bool,
 ):
     """Assemble and print the next agent's prompt for manual/provider-neutral mode.
 
@@ -3655,8 +3828,15 @@ def prompt(
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     served_handoff_id = _serving_handoff(project_id, agent_id, handoff_id)
+    open_ids = _open_dispatch_ids(project_id, agent_id, phase, served_handoff_id)
+    if open_ids and not reissue:
+        from core.engine.dispatch_lookup import open_dispatch_refusal
+        raise click.ClickException(open_dispatch_refusal(agent_id, open_ids))
+    from core.engine import prompt_assembler
     assembled_result = _assemble_prompt(
-        project_id, agent_id, state, True, unit_context, selection.dispatch_id
+        project_id, agent_id, state, True,
+        {**(unit_context or {}), prompt_assembler.SERVED_HANDOFF_KEY: served_handoff_id},
+        selection.dispatch_id,
     )
     if isinstance(assembled_result, tuple):
         assembled, prompt_metadata = assembled_result
@@ -3668,6 +3848,9 @@ def prompt(
         prompt_metadata=prompt_metadata,
         served_handoff_id=served_handoff_id,
     )
+    if open_ids:
+        from core.engine.dispatch_lookup import supersede_dispatches
+        supersede_dispatches(project_id, agent_id, phase, open_ids, selection.dispatch_id)
     if as_json:
         envelope = build_manual_envelope(
             project_id,
@@ -3899,11 +4082,17 @@ def ingest(
         # The ingest is already committed: warn, and leave the next dispatch to `mas prompt`.
         click.echo(f"[warn] next prompt not served: {exc.message}")
         return
+    open_ids = _open_dispatch_ids(project_id, nxt, cur_phase, served_handoff_id)
+    if open_ids:
+        from core.engine.dispatch_lookup import open_dispatch_refusal
+        click.echo(f"[warn] next prompt not served: {open_dispatch_refusal(nxt, open_ids)}")
+        return
     from core.engine import prompt_assembler
     for warning in prompt_assembler.unit_warnings(state, nxt, None):
         click.echo(f"[warn] {warning}", err=True)
     assembled_result = _assemble_prompt(
-        project_id, nxt, state, True, None, selection.dispatch_id
+        project_id, nxt, state, True,
+        {prompt_assembler.SERVED_HANDOFF_KEY: served_handoff_id}, selection.dispatch_id
     )
     if isinstance(assembled_result, tuple):
         assembled_next, prompt_metadata = assembled_result
@@ -3955,9 +4144,8 @@ def registry_seed(db_path: Path | None):
     Example: mas registry seed
     """
     try:
-        from core.utils.registry_seed import seed
-        from core.utils import log_helpers
-        counts = seed(db_path=db_path or log_helpers.DB_PATH)
+        from core.utils.registry_seed import default_db_path, seed
+        counts = seed(db_path=db_path or default_db_path())
         for table, n in counts.items():
             click.echo(f"  {table}: {n} rows")
         click.echo("[ok] Registry seeded.")
@@ -3986,8 +4174,9 @@ def registry_list(table: str):
         )
         sys.exit(1)
 
-    from core.utils.log_helpers import DB_PATH, _get_connection
-    conn = _get_connection(DB_PATH)
+    from core.utils.log_helpers import _get_connection
+    from core.utils.registry_seed import default_db_path
+    conn = _get_connection(default_db_path())
     try:
         rows = conn.execute(f"SELECT * FROM {table}").fetchall()  # noqa: S608
         col_names = [desc[0] for desc in conn.execute(f"SELECT * FROM {table} LIMIT 0").description]  # noqa: S608

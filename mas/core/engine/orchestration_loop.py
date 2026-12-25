@@ -917,8 +917,13 @@ class OrchestrationLoop:
 
         # 5. Phase advance
         if new_phase is not None:
-            sm.snapshot(phase)                         # checkpoint before leaving phase
-            sm.write("master_orchestrator", "core_identity", "current_phase", new_phase)
+            snapshot = sm.snapshot(phase)              # checkpoint before leaving phase
+            written = sm.write("master_orchestrator", "core_identity", "current_phase", new_phase,
+                               transition={"snapshot": snapshot.name, "source": "autonomous_loop"})
+            if not written:
+                raise _EscalationRequired(
+                    f"Phase transition {phase} -> {new_phase} was not committed, the phase is "
+                    f"unchanged: {written.guidance or written.reason}")
             sm.system_append("workflow", "completed_phases", phase)
             self._write_phase_document(phase, state, sm.project_dir)
             print(f"  [snapshot] {phase} saved")

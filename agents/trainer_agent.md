@@ -51,6 +51,12 @@ This produces:
 - `projects/{project_id}/training/training_brief.yaml`
 - New entries in `roster/training_backlog.yaml`
 
+When `evaluation/PROCESS_FINDINGS.yaml` exists, the candidates come from its findings,
+and those labelled `score-only` come from metric scores. A systemic mark means that the
+same component file appears in the backlog or in the findings of another project: check
+that it is the same defect before you cite it. A backlog entry with no category counts only
+when it also targets the finding's agent or names a word of its category.
+
 Review the brief and check if any proposals are **systemic** — the same metric
 was low in a previous project too. Check the backlog for patterns:
 ```bash

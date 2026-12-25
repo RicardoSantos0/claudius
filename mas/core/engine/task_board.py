@@ -258,7 +258,7 @@ def release_check(
     finding id. It never excuses a missing unit, a stage short of
     approved, or a commit other than the one reviewed.
     """
-    from core.engine.readers import _leaf_text, _term_pattern
+    from core.engine.readers import _leaf_text, _term_pattern, _decision_field
     from core.engine.shared_state_manager import SharedStateManager
     from core.utils.config import resolve_project_dir
 
@@ -297,7 +297,9 @@ def release_check(
             )
         else:
             # What the decision rules, not what it rejected: alternatives are not searched.
-            text = " ".join(_leaf_text(record.get(k)) for k in ("value", "rationale", "related_to"))
+            ruled = [_decision_field(record, "value"), _decision_field(record, "rationale"),
+                     record.get("related_to")]
+            text = " ".join(_leaf_text(part) for part in ruled)
             unnamed = [str(f.get("id")) for f in findings
                        if not _finding_pattern(str(f.get("id"))).search(text)]
             names = [str(n) for n in [unit_id, *(unit.get("aliases") or [])]]
@@ -322,13 +324,14 @@ def _finding_pattern(finding_id: str) -> re.Pattern:
 def _decision_record(state: dict | None, project_dir: Path, decision_id: str) -> dict | None:
     """The decision with this id from the state, else from the decision log file."""
     from core.engine.consistency_check import _load_yaml
+    from core.engine.readers import _decision_field
 
     sources = [((state or {}).get("decisions") or {}).get("decision_log")]
     on_disk = _load_yaml(project_dir / "decisions" / "decision_log.yaml")
     sources.append(on_disk.get("decision_log") if isinstance(on_disk, dict) else on_disk)
     for log in sources:
         for entry in log or []:
-            if isinstance(entry, dict) and decision_id in (entry.get("decision_id"), entry.get("id")):
+            if isinstance(entry, dict) and _decision_field(entry, "decision_id") == decision_id:
                 return entry
     return None
 

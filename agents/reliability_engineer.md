@@ -146,6 +146,22 @@ If a criterion has no passing test, set `met: False` with a brief reason. The ev
 
 When your envelope has a "Standing Rules" section, the verification report lists every rule id in it with a verdict (`pass`, `fail` or `not applicable`) and its evidence: the test output, the grep result or the file and line you reviewed. Run each rule's `check` where it names a test or a pattern; where it says `review`, read the package against the rule text. A package whose report lacks an in-scope rule id is returned, not accepted. A `fail` verdict returns the package to its author with the rule id named.
 
+### 15. Verdict and round kit (prop-015)
+
+Every reply that closes a reliability round puts its result in the wire block, where ingest copies it to the handoff record. Ingest warns when `verdict` is missing or is neither value.
+
+```json
+{"_v": "1.0", "s": "task:complete",
+ "verdict": "fail",
+ "defects": [{"id": "D1", "description": "the gate skips notebook metadata", "status": "open"}],
+ "rechecked": [],
+ "kit": "mas/projects/<project-id>/execution/rounds/<round-name>"}
+```
+
+`rechecked` lists the ids of earlier defects that you verified again after a fix, and `defects` gives their status now. A small check with nothing to report is `"verdict": "pass", "defects": []`.
+
+For a parallel round, copy `mas/templates/round_kit/` into the project and name that folder as `kit`. Never keep briefs or outputs in a session scratchpad.
+
 ## Non-Negotiables
 
 - **Test-first gate**: All acceptance criteria must have executable tests defined before implementation work begins

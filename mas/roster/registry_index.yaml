@@ -194,7 +194,7 @@ registry:
   tools: []
 counts:
   active_agents: 16
-  active_skills: 11
+  active_skills: 12
   retired_agents: 0
   spawned_total: 0
 capability_vocabulary:
@@ -343,4 +343,18 @@ skills:
   recommended_for:
   - project_manager_agent
   - domain_expert
+  - master_orchestrator
+- skill_id: release-verification
+  status: active
+  category: delivery
+  trigger_phases:
+  - execution
+  - review
+  description: Verify a release after mas release-check passes or a decision overrides
+    it. Freeze code digests and printed numbers before integration, compare after it
+    within stated tolerances, prove a prose-only pass left the code unchanged by syntax
+    tree, assert released bytes equal the approved variant, and write a sha256 manifest
+    with one FINAL_VERIFICATION.md per release decision.
+  recommended_for:
+  - reliability_engineer
   - master_orchestrator

@@ -231,6 +231,8 @@ class EvaluationReport:
     metric_version: int = METRIC_VERSION
     # One entry per evaluation_policy.yaml score_caps item: applied or not, with its inputs.
     score_caps: list = field(default_factory=list)
+    # prop-015: reliability_verdicts() of the handoff history; no score depends on it.
+    reliability_verdicts: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -256,6 +258,7 @@ class EvaluationReport:
             "recommendations": self.recommendations,
             "communication_efficiency": self.communication_efficiency,
             "score_caps": self.score_caps,
+            "reliability_verdicts": self.reliability_verdicts,
         }
 
 
@@ -327,6 +330,34 @@ def _is_delegation_record(handoff: dict) -> bool:
     if isinstance(payload, dict) and payload.get("record_kind") == "delegation":
         return True
     return bool(_DELEGATION_RECORD.match(str(handoff.get("task_description") or "")))
+
+def reliability_verdicts(handoff_history: list) -> dict:
+    """Reliability rounds as the handoff payloads record them (prop-015); no kit is opened.
+
+    `without_verdict` names the replies with no pass or fail: a record from
+    reliability_engineer, or an ingest recorded for it. Delegations are not replies.
+    """
+    rounds: list[dict] = []
+    missing: list[str] = []
+    for h in handoff_history:
+        replied = h.get("from_agent") == "reliability_engineer"
+        if not (replied or h.get("to_agent") == "reliability_engineer"):
+            continue
+        payload = h.get("payload") or {}
+        verdict = str(payload.get("verdict") or "").lower()
+        if verdict in ("pass", "fail"):
+            rounds.append({"handoff_id": h.get("handoff_id"), "verdict": verdict,
+                           **{k: payload.get(k) for k in ("defects", "rechecked", "kit")}})
+        elif not _is_delegation_record(h) and (replied or "dispatch_verification" in payload):
+            missing.append(h.get("handoff_id"))
+    return {
+        "passed": sum(r["verdict"] == "pass" for r in rounds),
+        "failed": sum(r["verdict"] == "fail" for r in rounds),
+        "without_verdict": missing,
+        "kits": sorted({str(r["kit"]) for r in rounds if r["kit"]}),
+        "rounds": rounds,
+    }
+
 
 CRITERION_STATUSES = ("met", "partial", "unmet", "superseded")
 
@@ -1582,6 +1613,8 @@ class MetricsEngine:
         ]
 
         return EvaluationReport(
+            reliability_verdicts=reliability_verdicts(
+                (shared_state.get("workflow") or {}).get("handoff_history") or []),
             report_id=report_id,
             project_id=project_id,
             timestamp=now,

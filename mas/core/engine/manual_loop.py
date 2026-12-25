@@ -80,6 +80,7 @@ def verify_manual_dispatch(
     named_id = str((receipt or {}).get("dispatch_id") or "").strip()
     selection = None
     selection_action_id = None
+    superseded: set[str] = set()  # a reissue is newer than what it replaces, so it is met first
     # Newest first. A receipt picks the dispatch it names, so a newer one stays
     # unspent; without a receipt the newest selection for the phase is the reference.
     for row in _query(
@@ -89,6 +90,8 @@ def verify_manual_dispatch(
         limit=_ALL_EVENTS if receipt else 100,
     ):
         inputs = _event_inputs(row)
+        if inputs.get("decision_type") == "dispatch_superseded":
+            superseded.add(str(inputs.get("dispatch_id") or ""))
         candidate = inputs.get("route_selection", {})
         if inputs.get("decision_type") != "execution_route_selection" or not isinstance(
             candidate, dict
@@ -193,6 +196,18 @@ def verify_manual_dispatch(
             "reason": "receipt is incomplete or dispatch_id does not match",
         }
 
+    if dispatch_id in superseded:
+        return {
+            **base,
+            "status": "superseded",
+            "accepted": False,
+            "evidence": source,
+            "reported_provider": provider,
+            "reported_model": model,
+            "usage": usage,
+            "reason": "dispatch was superseded by a reissue",
+        }
+
     for row in _query(
         project_id=project_id,
         action_type="dispatch_receipt",
@@ -233,7 +248,10 @@ def verify_manual_dispatch(
             "reported_provider": provider,
             "reported_model": model,
             "usage": usage,
-            "reason": "reported provider/model is outside approved candidates",
+            "reason": (
+                f"reported {provider}/{model} is outside approved candidates ("
+                + ", ".join(sorted(f"{p}/{m}" for p, m in accepted_routes)) + ")"
+            ),
         }
 
     status_by_source = {
@@ -251,6 +269,31 @@ def verify_manual_dispatch(
         "usage": usage,
         "reason": "receipt matches an approved dispatch candidate",
     }
+
+
+def _receipt_refusal(project_id: str, agent_id: str, verification: dict) -> str:
+    """What did not match in a wrong receipt, and how to retry it."""
+    status, reason = verification["status"], verification["reason"]
+    mint = f"uv run mas prompt {project_id} {agent_id} --surface <s> --json"
+    if status == "superseded":
+        retry = "ingest with the dispatch id of the reissued prompt"
+    elif status == "replayed":
+        retry = f"that dispatch already has its reply; for new work mint another with `{mint}`"
+    elif verification.get("selected_model"):
+        retry = (
+            "ingest again with the same dispatch id and the provider and model the client "
+            f"actually used; for a model outside the approved ones run `{mint} --reissue`"
+        )
+    else:
+        retry = (
+            f"pass the dispatch id printed by `{mint}` (`uv run mas dispatches {project_id}` "
+            "lists them). Parent-side work needs a self-dispatch first: uv run mas prompt "
+            f"{project_id} master_orchestrator --surface <s> --json"
+        )
+    return (
+        "manual dispatch receipt gate blocked the ingest, nothing was written: "
+        f"{status} - {reason}. Retry: {retry}"
+    )
 
 
 _TASK_TEXT_LIMIT = 200
@@ -405,13 +448,13 @@ def apply_ingest(
     dispatch_verification = verify_manual_dispatch(
         project_id, acting, phase, dispatch_receipt
     )
-    unsafe_receipt = dispatch_verification["status"] in {
-        "mismatch", "replayed", "unmatched"
-    }
+    # A wrong receipt is refused whatever the reply asks for, before the first write,
+    # so the dispatch it named stays open for a corrected ingest.
+    if dispatch_verification["status"] in {"mismatch", "replayed", "unmatched", "superseded"}:
+        raise RuntimeError(_receipt_refusal(project_id, acting, dispatch_verification))
     receipt_required = bool(dispatch_verification.get("required"))
     if parsed.next_action in {"advance_phase", "delegate"} and (
-        unsafe_receipt
-        or (receipt_required and not dispatch_verification.get("accepted"))
+        receipt_required and not dispatch_verification.get("accepted")
     ):
         raise RuntimeError(
             "manual dispatch receipt gate blocked state-changing action: "
@@ -447,6 +490,19 @@ def apply_ingest(
             )
         large_note = note.strip()
     warnings: list[str] = []
+    # prop-015: a reliability round leaves its verdict on the handoff record.
+    verdict_fields: dict = {}
+    if acting == "reliability_engineer":
+        verdict_fields = {k: parsed.raw_wire[k] for k in ("defects", "rechecked", "kit")
+                          if k in parsed.raw_wire}
+        verdict = str(parsed.raw_wire.get("verdict") or "").strip().lower()
+        if verdict in ("pass", "fail"):
+            verdict_fields["verdict"] = verdict
+        else:
+            warnings.append(
+                "reliability_engineer reply carries no verdict: the wire block needs "
+                '"verdict": "pass" or "fail", with "defects", "rechecked" and "kit"'
+            )
     if dispatch_receipt and prompt_tokens == 0:
         warnings.append(
             "receipt-bearing ingest records zero prompt tokens; record the "
@@ -518,6 +574,7 @@ def apply_ingest(
                 "constraints_for_next": [],
                 "shared_state_fields_modified": [],
                 "dispatch_verification": dispatch_verification,
+                **verdict_fields,
             },
             token_usage={
                 "prompt_tokens": prompt_tokens,
@@ -705,31 +762,27 @@ def apply_ingest(
     if action == "advance_phase":
         new_phase = _next_phase(phase, mode)
         snapshot_path = sm.snapshot(phase)
-        sm.write("master_orchestrator", "core_identity", "current_phase", new_phase)
+        written = sm.write(
+            "master_orchestrator", "core_identity", "current_phase", new_phase,
+            transition={"actor": acting, "artifacts": parsed.artifacts,
+                        "snapshot": snapshot_path.name, "source": "manual_ingest"},
+        )
+        if not written:
+            raise RuntimeError(
+                f"phase transition {phase} -> {new_phase} was not committed, the phase is "
+                "unchanged (the reply's handoff and decisions are recorded): "
+                f"{written.guidance or written.reason}"
+            )
         completed = sm.load().get("workflow", {}).get("completed_phases", []) or []
         if phase not in completed:
             sm.append("master_orchestrator", "workflow", "completed_phases", phase)
-        try:
-            from core.engine.event_recorder import EventRecorder
-
-            EventRecorder().record_simple(
-                project_id=project_id,
-                actor=acting,
-                action_type="phase_transition",
-                intent=f"Phase transition: {phase} -> {new_phase}",
-                phase=new_phase,
-                artifacts=parsed.artifacts,
-                payload={
-                    "from_phase": phase,
-                    "to_phase": new_phase,
-                    "snapshot": snapshot_path.name,
-                    "source": "manual_ingest",
-                },
-            )
-        except Exception:
-            pass
         if new_phase == "closed":
-            sm.write("master_orchestrator", "core_identity", "status", "closed")
+            written = sm.write("master_orchestrator", "core_identity", "status", "closed")
+            if not written:
+                raise RuntimeError(
+                    "the phase is closed but the status closed was not committed (the reply's "
+                    f"handoff and decisions are recorded): {written.guidance or written.reason}"
+                )
             result.closed = True
         result.phase_after = new_phase
     elif action == "delegate" and parsed.next_agent:

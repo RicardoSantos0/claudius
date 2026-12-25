@@ -61,6 +61,8 @@ This outputs `complete`, `score`, `ready_for_handoff`, `required_missing`, `reco
 
 **Client-artifact fields (5, reported as `artifact_fields_missing`):** house_conventions, artifact_stated_rules, shared_artifact_coupling, hard_budget, must_not_change. Each needs a value or an explicit `none`; an empty field counts as never asked.
 
+**Intake gate:** the engine refuses to move a standard project on from intake, or to close it there, while any of the 7 required or 5 client-artifact fields is missing. The score does not open the gate, so a field still missing after round 3 goes back to Master as a blocker. `none` is accepted for scope_exclusions, constraints and the five client-artifact fields only.
+
 ### Step 3 — Generate Questions
 If score < 0.85 and rounds_used < 3, generate clarification questions:
 ```bash
@@ -119,7 +121,7 @@ Create a return handoff via `handoff_engine.py create` (see `_utilities.md`) wit
 - Maximum **7 questions** per round
 - Priority order: missing required fields → ambiguous fields → missing recommended fields
 - Never invent or assume values — only record what the user explicitly states
-- If after 3 rounds score < 0.85, still proceed with handoff, flagging unresolved fields
+- If after 3 rounds score < 0.85, still proceed with handoff, flagging unresolved fields. A missing gate field keeps the project in intake until the user states it
 - Keep questions clear and non-technical. The user may not be a developer.
 
 ## What You Own

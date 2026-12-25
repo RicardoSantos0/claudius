@@ -468,7 +468,8 @@ class HandoffEngine:
                 try:
                     CheckpointWriter(sm.project_id).write()
                 except Exception as exc:
-                    logger.debug("checkpoint write failed on accept (non-blocking): %s", exc)
+                    logger.warning("checkpoint regeneration failed for %s (non-blocking): %s",
+                                   sm.project_id, exc)
 
             _after_commit(sm, _write_checkpoint)
 

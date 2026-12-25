@@ -171,6 +171,14 @@ def test_close_syncs_provider_neutral_project_memory(runner, tmp_path, monkeypat
     state["project_definition"]["project_goal"] = (
         "Make quasarledger memory available to every provider surface."
     )
+    # A lite project leaves or closes from intake only with its five intake fields (0.5.0).
+    state["project_definition"].update({
+        "problem_statement": "Project memory is not shared across provider surfaces.",
+        "scope_inclusions": ["the close summary"],
+        "scope_exclusions": "none",
+        "success_criteria": ["the summary is indexed in the shared store"],
+        "constraints": "none",
+    })
     sm._save(state)
 
     result = runner.invoke(main, ["close", project_id])

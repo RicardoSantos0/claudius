@@ -47,6 +47,8 @@ Gather all available evidence:
 
 Note what is present and what is missing — both inform documentation_completeness.
 
+Read reliability results from the `reliability_verdicts` block of the report, which the engine builds from the handoff payloads: the rounds passed and failed, the defects and rechecks of each round, the kits, and the handoffs that replied without a verdict. Do not open round kits to find a verdict. Report each handoff listed under `without_verdict` as a documentation finding.
+
 An explicit coverage mapping counts only when both the implementation file and at
 least one mapped test are present in `changed_files`. If reliable changed-files
 context is unavailable, record the metric as `not_applicable` with that cause rather

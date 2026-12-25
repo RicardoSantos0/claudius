@@ -27,7 +27,7 @@ from core.config import get_projects_dir, resolve_project_dir
 from core.utils.log_helpers import _get_connection, DB_PATH
 from core.utils.wire_protocol import encode as wire_encode, decode as wire_decode
 from core.engine.metrics_engine import MetricsEngine
-from core.engine.training_engine import TrainingEngine
+from core.engine.training_engine import TrainingEngine, analyze_with_findings
 from core.engine.spawn_policy import SpawnPolicyEngine
 from core.engine.capability_registry import CapabilityRegistry
 from core.engine.intake_checker import IntakeChecker
@@ -175,7 +175,9 @@ def mas_list_projects() -> str:
 @mcp.tool()
 def mas_status(project_id: str) -> str:
     """Status summary for a project: phase, status, mode, owner, pending-handoff count."""
-    st = _sm(project_id).load()
+    from core.engine.capability_registry import read_for_status
+
+    st, _ = read_for_status(project_id, lambda pid: _sm(pid).load())
     ci = st.get("core_identity", {})
     wf = st.get("workflow", {})
     pending = [h for h in wf.get("handoff_history", []) if _is_pending(h)]
@@ -475,6 +477,7 @@ def mas_prompt_envelope(
     handoff_id: str = "",
     unit: str = "",
     mentions: list[str] | None = None,
+    reissue: bool = False,
 ) -> str:
     """Return a structured provider-neutral manual execution envelope as YAML.
 
@@ -482,7 +485,9 @@ def mas_prompt_envelope(
     addressed to the agent. Ingesting against the dispatch completes it. When several
     are pending for the agent, pass `handoff_id`; the reply is an Error naming them.
     unit and mentions add the unit's recorded rulings, as in mas_prompt; the envelope
-    carries any warnings under `warnings`. mentions needs unit."""
+    carries any warnings under `warnings`. mentions needs unit.
+    While a dispatch of this agent and handoff is open in the phase the reply is an
+    Error naming it; reissue=True replaces it and its receipt is then refused."""
     if mentions and not unit:
         return "Error: mentions needs unit (CLI: --mentions needs --unit)"
     from core.engine.agent_ids import normalize_agent_id
@@ -503,7 +508,6 @@ def mas_prompt_envelope(
     phase = state.get("core_identity", {}).get("current_phase", "")
     assembler = PromptAssembler(agents_dir=mas_root().parent / "agents")
     unit_context, warnings = _unit_context(state, aid, unit, mentions)
-    prompt_text = assembler.assemble(aid, state, unit_context)
     router = ExecutionProfileRouter()
     selection = router.resolve(
         aid,
@@ -537,12 +541,26 @@ def mas_prompt_envelope(
         served = HandoffEngine().serving_handoff(_sm(project_id), aid, handoff_id or None)
     except ValueError as exc:
         return f"Error: {str(exc).replace('--handoff-id', 'handoff_id')}"
+    from core.engine.dispatch_lookup import (
+        open_dispatch_refusal,
+        open_dispatches,
+        supersede_dispatches,
+    )
+
+    open_ids = open_dispatches(project_id, aid, phase, served)
+    if open_ids and not reissue:
+        return f"Error: {open_dispatch_refusal(aid, open_ids).replace('--reissue', 'reissue=True')}"
+    from core.engine import prompt_assembler
+    prompt_text = assembler.assemble(
+        aid, state, {**(unit_context or {}), prompt_assembler.SERVED_HANDOFF_KEY: served})
     router.record_route_selection(
         project_id,
         selection,
         prompt_metadata=assembler.last_prompt_metadata,
         served_handoff_id=served,
     )
+    if open_ids:
+        supersede_dispatches(project_id, aid, phase, open_ids, selection.dispatch_id)
     try:
         from core.db import record_prompt_estimate
         record_prompt_estimate(
@@ -877,8 +895,11 @@ def mas_analyze_training(project_id: str, report_json: str) -> str:
         report_data = json.loads(report_json)
     except Exception as e:
         return f"Error: Invalid report_json: {e}"
-    proposals = _training_engine.analyze_evaluation_report(report_data, project_id=project_id)
-    return yaml.dump([p.__dict__ for p in proposals], default_flow_style=False, allow_unicode=True)
+    proposals, notes = analyze_with_findings(
+        _training_engine, report_data, project_id,
+        resolve_project_dir(project_id), get_projects_dir())
+    head = "".join(f"# note: {n}\n" for n in notes)
+    return head + yaml.dump([p.__dict__ for p in proposals], default_flow_style=False, allow_unicode=True)
 
 
 @mcp.tool()
@@ -1548,14 +1569,18 @@ def mas_release_check(project_id: str, unit_id: str, commit: str, decision_id: s
 @mcp.tool()
 def mas_close_preflight(project_id: str) -> str:
     """Read-only: list what blocks `mas close` (pending handoffs, open questions older than
-    30 days, released units without an approvals row, memory_routing.yaml, repair debt).
+    30 days, released units without an approvals row, memory_routing.yaml, repair debt,
+    missing intake fields of a project still in intake).
     CLI twin: `mas close --preflight-only`."""
     from pathlib import Path
     from core.engine.close_preflight import run_preflight
     sm = _get_sm(project_id)
     if not sm.exists():
         return f"Error: Project '{project_id}' not found."
-    findings = run_preflight(project_id, sm.load(), sm.project_dir, Path(get_projects_dir()))
+    from core.engine.lifecycle_guard import intake_close_findings
+    state = sm.load()
+    findings = run_preflight(project_id, state, sm.project_dir, Path(get_projects_dir()))
+    findings += intake_close_findings(state, sm.project_dir)
     if not findings:
         return "Preflight clear."
     return "\n".join(f"[{'blocks' if f.blocking else 'warn'}] {f.condition}: {f.detail}. {f.hint}"
@@ -1623,7 +1648,8 @@ def mas_reopen(project_id: str, phase: str = "execution", reason: str = "") -> s
 def mas_close(project_id: str, force: bool = False, decision_id: str = "") -> str:
     """Finalize a project through the same preflight as `mas close`. force=true closes
     past the preflight findings and needs decision_id, a logged decision that authorises
-    it. `mas_close_preflight` lists the findings without closing."""
+    it. `mas_close_preflight` lists the findings without closing. The close records the
+    commit, cleanliness and record-file hashes of each delivery tree (governed_paths)."""
     return _run_cli("close", project_id, *(["--force"] if force else []),
                     *(["--decision", decision_id] if decision_id else []))
 

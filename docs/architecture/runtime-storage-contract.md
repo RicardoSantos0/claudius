@@ -26,7 +26,8 @@ is migrated when its row carries a render hash; until then `shared_state.yaml`
 is authoritative and the row is a mirror. A migrated state write is one
 transaction holding the versioned row and its event (for a decision, the
 `decision_recorded` event under the reconciler's deterministic key, so
-`mas sync` adds none). `shared_state.yaml` and `decisions/decision_log.yaml`
+`mas sync` adds none; for a phase change, its `phase_transition` event, matched
+by `from_phase`). `shared_state.yaml` and `decisions/decision_log.yaml`
 are then rendered from the committed row and their SHA-256 is recorded. A
 failed commit leaves both files unchanged. Load reads SQL for a migrated
 project, so the files may be deleted and are re-rendered by the next write.

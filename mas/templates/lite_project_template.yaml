@@ -20,6 +20,13 @@ lite_project:
   # ============================================================
   # PHASE 1 — INTAKE + SPECIFICATION (collapsed)
   # Written by Master Orchestrator directly. No Inquirer needed.
+  #
+  # Intake gate: the project cannot leave or close from intake until
+  # problem_statement, scope.files_to_change (or scope.inclusions),
+  # scope.exclusions, success_criteria and constraints are recorded in
+  # shared state (project_definition) or under "specification:" in
+  # intake/clarified_spec.yaml. Filling this template alone records
+  # nothing. Write "none" for no exclusions or no constraints.
   # ============================================================
   intake_and_spec:
     project_id: ""                    # proj-YYYYMMDD-NNN-slug

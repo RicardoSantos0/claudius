@@ -141,8 +141,9 @@ mas ingest <project-id> --agent product_manager_agent `
   --reported-model claude-opus-5-5 --verification-source client < response.txt
 ```
 
-MCP clients pass the same fields to `mas_ingest`. Missing, mismatched, or
-replayed required receipts block state change. Legacy projects without a
+MCP clients pass the same fields to `mas_ingest`. An incomplete, mismatched,
+replayed or superseded receipt refuses the whole ingest before any write. A
+missing required receipt blocks state change. Legacy projects without a
 persisted selection remain compatible. Autonomous `mas run` is
 `engine_enforced` and checks provider-reported identity.
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -118,6 +119,43 @@ def _leaf_text(node: Any) -> str:
 _NEGATION = re.compile(r"\b(?:not|never|no|nothing|neither|nor|cannot)\b|n't\b", re.I)
 
 
+# A finite "supersedes" joined by "and" or "but" to what precedes it has left the negation's
+# reach; "supersede" and "superseded" may still share the negated auxiliary.
+_NEW_PREDICATE = re.compile(
+    r"\b(?:and|but)\s+(?:(?:also|instead|now|so|thus|therefore|it|this|that|which|\w+ly)\s+)*$", re.I)
+_SHORT_KEYS = {"decision_id": "id", "value": "v", "rationale": "rat"}
+
+
+def _decision_field(record: dict, key: str) -> Any:
+    """The record's `key`, else its wire short form (`id`, `v`, `rat`)."""
+    return record.get(key) or record.get(_SHORT_KEYS[key])
+
+
+def _negated(clause: str, verb: str) -> bool:
+    """Whether a negation in `clause` (the text before `verb`) governs the verb.
+
+    A negation governs unless it sits in a hyphenated word that stops short of the verb ("the
+    no-table rule"), or the verb opens a new predicate ("no longer keeps two tables and
+    supersedes"). With "that" between the negation and the "and" or "but", the new predicate
+    is still inside what is negated ("does not say that it replaces and supersedes"). A
+    negated subject ("nothing here", "no part of this") governs every verb that follows it.
+    """
+    for word in _NEGATION.finditer(clause):
+        compound = next(t for t in re.finditer(r"\S+", clause) if t.end() > word.start())
+        if (re.search(r"\w-\w", compound.group()) and compound.end() < len(clause)
+                and not compound.group().lower().startswith("no-one")):
+            continue
+        token, rest = word.group().lower(), clause[word.end():]
+        subject = token in ("nothing", "neither", "nor") or (
+            token == "no" and not re.match(r"\s+longer\b", rest, re.I))
+        opened = _NEW_PREDICATE.search(rest)
+        if (not subject and verb.lower().startswith("supersedes") and opened
+                and not re.search(r"\bthat\b", rest[:opened.start()], re.I)):
+            continue
+        return True
+    return False
+
+
 _NOT_A_RULING = re.compile(r"\b(?:would|could|should|may|might)\b", re.I)
 _PROPOSED = re.compile(r"\bpropos(?:al|ed)\s+to\s*$", re.I)
 _TURNED_DOWN = re.compile(r"\b(?:rejected|declined|withdrawn)\b", re.I)
@@ -126,9 +164,9 @@ _TURNED_DOWN = re.compile(r"\b(?:rejected|declined|withdrawn)\b", re.I)
 def _superseded_in(text: str) -> list[str]:
     """Decision ids that `text` supersedes.
 
-    A verb is negated when a negation word stands earlier in its own clause ("does not in any
-    way supersede", "no longer supersedes", "nothing here supersedes", "neither supersedes nor
-    changes"); a clause ends at . ; : , ! ? or a line break. A supersession that is only asked,
+    A verb is negated when a negation word earlier in its own clause governs it (see _negated:
+    "does not in any way supersede", "no longer supersedes", "nothing here supersedes"); a
+    clause ends at . ; : , ! ? or a line break. A supersession that is only asked,
     proposed, turned down or hypothetical marks nothing: a question mark ends its clause; it
     follows "proposal to" or "proposed to"; "would", "could", "should", "may" or "might" stands
     earlier in its clause; or "rejected", "declined" or "withdrawn" stands anywhere in its
@@ -141,7 +179,7 @@ def _superseded_in(text: str) -> list[str]:
         clause = re.split(r"[.;:,!?\n]", before)[-1]
         sentence = re.split(r"[.!?\n]", before)[-1] + match.group(0) + re.split(r"[.!?\n]", after)[0]
         asked = re.search(r"[.;:,!?\n]", after)
-        if (_NEGATION.search(clause) or _NOT_A_RULING.search(clause) or _PROPOSED.search(before)
+        if (_negated(clause, match.group(0)) or _NOT_A_RULING.search(clause) or _PROPOSED.search(before)
                 or (asked and asked.group() == "?") or _TURNED_DOWN.search(sentence)):
             continue
         ids += re.findall(r"d-\d+", match.group(1), re.I)
@@ -156,7 +194,7 @@ def _term_pattern(term: str) -> re.Pattern:
 
 def _superseding_id(log: list[dict], index: int) -> str | None:
     """The latest later decision that names log[index] as superseded, if any."""
-    own = str(log[index].get("decision_id") or "")
+    own = str(_decision_field(log[index], "decision_id") or "")
     if not own:
         return None
     by_field = log[index].get("superseded_by")
@@ -165,11 +203,11 @@ def _superseding_id(log: list[dict], index: int) -> str | None:
     for later in reversed(log[index + 1:]):
         named = later.get("supersedes")
         named = [named] if isinstance(named, str) else list(named or [])
-        for text in (later.get("value"), later.get("rationale")):
+        for text in (_decision_field(later, "value"), _decision_field(later, "rationale")):
             if isinstance(text, str):
                 named += _superseded_in(text)
         if own.lower() in {str(n).lower() for n in named}:
-            return str(later.get("decision_id") or "") or None
+            return str(_decision_field(later, "decision_id") or "") or None
     return None
 
 
@@ -188,10 +226,10 @@ def _rulings_naming(log: list[dict], terms: list[str]) -> list[dict]:
         if not any(p.search(text) for p in patterns):
             continue
         rows.append({
-            "decision_id": record.get("decision_id") or record.get("id") or "?",
+            "decision_id": _decision_field(record, "decision_id") or "?",
             "date": str(record.get("recorded_at") or record.get("timestamp") or "")[:10],
             "source": record.get("source") or "-",
-            "value": str(record.get("value") or record.get("rationale") or ""),
+            "value": str(_decision_field(record, "value") or _decision_field(record, "rationale") or ""),
             "superseded_by": _superseding_id(log, index),
         })
     return rows[::-1]
@@ -426,6 +464,14 @@ def _conditions(where: list | None) -> list[tuple[str, str, Any]]:
     return parsed
 
 
+def _quoted_words(text: str) -> str:
+    """Quote the words FTS5 cannot read bare, such as `d-462` or `d-462/name`. Text that
+    already quotes is left as written."""
+    if '"' in text:
+        return text
+    return " ".join(f'"{w}"' if re.search(r"[^\w*]", w) else w for w in text.split())
+
+
 def _memory_rows(project_id: str, text: str) -> list[dict]:
     """FTS5 matches (best first) over the indexed event payloads of one project: the
     decisions, rule records and close summaries recorded as events. Read-only."""
@@ -445,6 +491,9 @@ def _memory_rows(project_id: str, text: str) -> list[dict]:
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc) or "unable to open" in str(exc):
             return []
+        quoted = _quoted_words(text)
+        if quoted != text:
+            return _memory_rows(project_id, quoted)
         raise ValueError(f"cannot search memory for {text!r}: {exc}") from exc
     return [_event_record(r) for r in rows]
 
@@ -517,3 +566,150 @@ def query(
             "name fewer fields, add a where condition, or page with offset"
         )
     return answer
+
+
+# ---------------------------------------------------------------------------
+# task memory (prop-033): what one dispatch needs, ranked and bounded
+# ---------------------------------------------------------------------------
+
+MEMORY_TOKENS = 1200
+# Running ceilings of the three tiers: decisions, close summaries and lessons, handoffs.
+# A tier that does not fill its share leaves the rest to the next one.
+_TIER_CEILINGS = (900, 1050, MEMORY_TOKENS)
+_LINE_CHARS = 160
+_WORD = re.compile(r"[A-Za-z0-9_-]{3,}")
+_COMMON_WORDS = frozenset(
+    "and the for with from into that this not are was its has have all any but per one two "
+    "each them then than only also must should when which will can may".split())
+
+
+def _words(text: str) -> list[str]:
+    return [w for w in dict.fromkeys(_WORD.findall(text.lower())) if w not in _COMMON_WORDS]
+
+
+def _short(text: Any) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= _LINE_CHARS else text[:_LINE_CHARS].rstrip() + "..."
+
+
+def _decision_lines(log: list, task: str, unit_terms: list[str], rule_ids: list[str],
+                    query: list[str], shown: str):
+    """One line per standing decision the dispatch calls for, most wanted first: those the
+    task names, then in turn the next of those naming the unit, those matching the task and
+    those that set a rule in scope. A superseded one, or one `shown` already lists, is left
+    out."""
+    from core.engine.standing_rules import best_matches
+
+    records = [r for r in log if isinstance(r, dict) and _decision_field(r, "decision_id")]
+    ids = [str(_decision_field(r, "decision_id")) for r in records]
+    texts = [_leaf_text(r) for r in records]
+    newest = range(len(records) - 1, -1, -1)
+
+    named = [i for i in newest
+             if re.search(rf"(?<![\w:-]){re.escape(ids[i])}(?![\w-])", task)]
+    patterns = [_term_pattern(t) for t in unit_terms]
+    of_unit = [i for i in newest if any(p.search(texts[i]) for p in patterns)]
+    # "other-project:d-001/name" is another log's decision, so only a bare prefix counts.
+    setting = {m.group(1) for r in rule_ids if (m := re.match(r"(d-[\w-]+)(?=/|$)", r))}
+    of_rules = [i for i in newest if ids[i] in setting]
+    turns = zip_longest(of_unit, best_matches(texts, query), of_rules)
+
+    for index in dict.fromkeys([*named, *(i for turn in turns for i in turn)]):
+        if index is None or f"- {ids[index]} (" in shown or _superseding_id(records, index):
+            continue
+        record = records[index]
+        date = str(record.get("recorded_at") or record.get("timestamp") or "")[:10]
+        value = _decision_field(record, "value") or _decision_field(record, "rationale") or ""
+        yield f"- {ids[index]} ({date or 'undated'}): {_short(value)}"
+
+
+def _family_lines(project_id: str, target_area: str, query: list[str]):
+    """Close-summary lines, routed lessons and other projects' rules of the lineage family
+    (`mas init` files a project by the same function), best match first."""
+    from core.db import query_events
+    from core.engine.cross_project import _parse, family_for
+    from core.engine.standing_rules import LESSON_EVENT, RULES_EVENT, best_matches
+
+    areas = {row["project_id"]: _event_record(row)["payload"]["params"]["inputs"].get(
+        "target_area") for row in query_events(action_type="project_initialized", limit=100000)}
+    family = family_for(_parse(project_id)["slug"], target_area or areas.get(project_id))
+    lines: list[str] = []
+    seen: set[tuple[str, str, str]] = set()
+    for action in ("project_closed", LESSON_EVENT, RULES_EVENT):
+        for row in query_events(action_type=action, limit=100000):  # newest first
+            other = row["project_id"]
+            if family_for(_parse(other)["slug"], areas.get(other)) != family:
+                continue
+            inputs = _event_record(row)["payload"]["params"]["inputs"]
+            key = (action, other, str(inputs.get("key", "")))
+            if key in seen:
+                continue
+            seen.add(key)
+            if action == "project_closed":
+                for line in str(inputs.get("project_summary") or "").splitlines():
+                    text = line.strip().lstrip("-* ")
+                    if text and not line.startswith("#"):
+                        lines.append(f"- {other} at close: {_short(text)}")
+            elif action == LESSON_EVENT:
+                entry = inputs["entry"]
+                lines.append(f"- {other} lesson ({entry.get('ref')}): {_short(entry['lesson'])}")
+            elif other != project_id:  # this project's rules are in the Standing Rules block
+                lines += [f"- {other} rule {r['id']}: {_short(r['text'])}"
+                          for r in inputs["rules"] if r["status"] == "active"]
+    lines = list(dict.fromkeys(lines))
+    return [lines[i] for i in best_matches(lines, query)]
+
+
+def _handoff_lines(history: list, serving_id: str, query: list[str]):
+    """Earlier handoffs of the project: those matching the task, then the newest."""
+    from core.engine.standing_rules import best_matches
+
+    rows = []
+    for h in history:
+        handoff_id = str(h.get("handoff_id") or h.get("id") or "")
+        task = h.get("task_description") or h.get("task")
+        if handoff_id and task and handoff_id != serving_id:
+            rows.append(f"- {handoff_id} to {h.get('to_agent') or h.get('to')} "
+                        f"({_handoff_status(h) or 'open'}): {_short(task)}")
+    order = [*best_matches(rows, query), *range(len(rows) - 1, -1, -1)]
+    return [rows[i] for i in dict.fromkeys(order)]
+
+
+def _task_memory(state: dict, agent_id: str, serving: dict, unit_terms: list[str],
+                 rule_ids: list[str], shown: str = "") -> str:
+    """The memory section of one dispatch, at most MEMORY_TOKENS; "" when nothing fits.
+
+    The query is the agent's role, the serving handoff's task, the unit's names and the ids
+    of the rules in scope. `shown` is text the envelope already carries.
+    """
+    from core.utils.token_counter import TokenCounter
+
+    project_id = str((state.get("core_identity") or {}).get("project_id") or "")
+    definition = state.get("project_definition") or {}
+    task = str(serving.get("task_description") or serving.get("task") or "")
+    subject = task or f"{definition.get('project_goal') or ''} {definition.get('target_area') or ''}"
+    query = list(dict.fromkeys(
+        [*_words(subject), agent_id, *(t.lower() for t in unit_terms), *rule_ids]))
+    log = (state.get("decisions") or {}).get("decision_log") or []
+    history = (state.get("workflow") or {}).get("handoff_history") or []
+    tiers = (
+        ("Decisions (full text: mas decisions):",
+         lambda: _decision_lines(log, task, unit_terms, rule_ids, query, shown)),
+        ("From close summaries and routed lessons:",
+         lambda: _family_lines(project_id, definition.get("target_area"), query)),
+        ("Earlier handoffs:",
+         lambda: _handoff_lines(
+             history, str(serving.get("handoff_id") or serving.get("id") or ""), query)),
+    )
+    counter = TokenCounter()
+    out: list[str] = []
+    used = 0
+    for (title, lines), ceiling in zip(tiers, _TIER_CEILINGS):
+        head = title
+        for line in lines():
+            cost = counter.count(f"{head}\n{line}\n" if head else f"{line}\n")
+            if used + cost > ceiling:
+                break
+            out += [head, line] if head else [line]
+            head, used = "", used + cost
+    return "\n".join(out)

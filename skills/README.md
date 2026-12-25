@@ -38,6 +38,7 @@ Reusable beyond the MAS lifecycle.
 | [`skill-builder`](skill-builder/) | Create new skills, optimize existing ones, or audit skill quality against Claude Code best practices. |
 | [`graphify`](graphify/) | Turn any folder (code, docs, papers) into a navigable knowledge graph with community detection and query/path/explain tools — fast navigation and grounded answers about architecture and file relationships. |
 | [`frontend-design`](frontend-design/) | Create distinctive, production-grade frontend interfaces — web components, pages, or apps. |
+| [`release-verification`](release-verification/) | Freeze the source before integration, compare results within stated tolerances, prove a prose-only pass left code unchanged, assert released bytes equal the approved variant, and write a sha256 manifest with a FINAL_VERIFICATION.md per release decision. |
 
 ## Authoring
 

@@ -476,10 +476,14 @@ class SharedStateManager:
     # --- WRITE ---
 
     def write(self, agent_id: str, section: str, field: str,
-              value: Any) -> WriteResult:
+              value: Any, transition: dict | None = None) -> WriteResult:
         """
         Write a value to section.field with full governance checks.
         Returns WriteResult(success, reason).
+
+        A change of core_identity.current_phase carries its phase_transition
+        event. ``transition`` adds payload keys to that event; its ``actor``
+        names who moved the phase when that is not ``agent_id``.
         """
         from core.engine.agent_ids import normalize_agent_id
 
@@ -538,10 +542,11 @@ class SharedStateManager:
         # 5. Apply write
         if section not in state:
             state[section] = {}
+        event = self._transition_event(agent_id, state, field_path, value, transition)
         state[section][field] = value
         state["core_identity"]["updated_at"] = datetime.now(timezone.utc).isoformat()
         try:
-            self._save(state)
+            self._save_with_transition(state, event)
         except StateCommitError as exc:
             return WriteResult(False, "state_commit_failed", str(exc))
         self.logger.log_write(agent_id, field_path, self.project_id, True)
@@ -552,7 +557,7 @@ class SharedStateManager:
                 from core.engine.checkpoint_writer import CheckpointWriter
                 CheckpointWriter(self.project_id).write()
             except Exception as exc:
-                logger.debug("checkpoint write failed (non-blocking): %s", exc)
+                logger.warning("checkpoint of %s was not regenerated: %s", self.project_id, exc)
 
         return WriteResult(True)
 
@@ -591,6 +596,7 @@ class SharedStateManager:
         if section not in state:
             state[section] = {}
 
+        event = self._transition_event(target_agent, state, field_path, value)
         current = state[section].get(field, [])
         if isinstance(current, list):
             if isinstance(value, list):
@@ -602,7 +608,7 @@ class SharedStateManager:
             state[section][field] = value
 
         state["core_identity"]["updated_at"] = datetime.now(timezone.utc).isoformat()
-        self._save(state)
+        self._save_with_transition(state, event)
         self.logger.log(
             "write_as",
             project_id=self.project_id,
@@ -781,6 +787,9 @@ class SharedStateManager:
             return {}, refusal
         phase = state.get("core_identity", {}).get("current_phase")
         in_state = state.get("decisions", {}).get("decision_log", []) or []
+        warning = None
+        if not criteria_unchanged:  # read before the write changes the criteria
+            warning = self._criteria_warning(state, supersedes, related_to)
         entry = {
             "decision_id": decision_id or self._next_decision_id(in_state),
             "value": value,
@@ -798,7 +807,10 @@ class SharedStateManager:
             entry["supersedes_acceptance"] = supersedes
         if criteria_unchanged:
             entry["criteria_unchanged"] = True
-        return entry, self.append(agent_id, "decisions", "decision_log", entry)
+        result = self.append(agent_id, "decisions", "decision_log", entry)
+        if result and warning:
+            result.guidance = f"{warning} {result.guidance}".strip()
+        return entry, result
 
     def _decision_refusal(self, state: dict, source: str | None, require_source: bool,
                           supersedes: list, criteria_unchanged: bool,
@@ -822,7 +834,10 @@ class SharedStateManager:
                                "a decision either supersedes criteria or leaves them unchanged.")
         if supersedes or criteria_unchanged:
             return None
-        open_cited = self._open_criteria_cited_by(state, related_to)
+        try:
+            open_cited = self._open_criteria_cited_by(state, related_to)
+        except Exception:
+            return None  # the decision is recorded with the warning of _criteria_warning
         if open_cited:
             return WriteResult(
                 False, "criteria_not_addressed:" + ",".join(open_cited),
@@ -831,6 +846,25 @@ class SharedStateManager:
                 "or --criteria-unchanged.")
         return None
 
+    def _criteria_warning(self, state: dict, supersedes: list,
+                          related_to: list[str]) -> str | None:
+        """What `mas decide` must say about the cited criteria while still recording."""
+        try:
+            cited = self._open_criteria_cited_by(state, related_to)
+        except Exception as exc:
+            return ("the task board cannot be read, so the criteria the related tasks cite "
+                    f"were not checked: {' '.join(str(exc).split())}.")
+        if not supersedes or not cited:
+            return None
+        named = [e.get("id") if isinstance(e, dict) else e for e in supersedes]
+        criteria = state.get("project_definition", {}).get("acceptance_criteria") or []
+        for criterion in criteria:
+            if (any(_acceptance_matches(criterion, str(n)) for n in named)
+                    and any(_acceptance_matches(criterion, c) for c in cited)):
+                return None
+        return (f"the related tasks cite {', '.join(cited)} and --supersedes-acceptance "
+                "names none of them.")
+
     def _open_criteria_cited_by(self, state: dict, related_to: list[str]) -> list[str]:
         """Criteria still in force that the tasks named in `related_to` cite."""
         tasks = {str(r) for r in related_to}
@@ -838,12 +872,8 @@ class SharedStateManager:
             return []
         from core.engine.task_board import TaskBoard
 
-        try:
-            board = TaskBoard(self.project_id, projects_root=self.projects_root)
-            rows = [t for t in (board.get_task(t) for t in sorted(tasks)) if t]
-        except Exception as exc:
-            logger.debug("task board unreadable for criteria check: %s", exc)
-            return []
+        board = TaskBoard(self.project_id, projects_root=self.projects_root)
+        rows = [t for t in (board.get_task(t) for t in sorted(tasks)) if t]
         criteria = state.get("project_definition", {}).get("acceptance_criteria")
         if not isinstance(criteria, list):
             return []
@@ -886,6 +916,38 @@ class SharedStateManager:
             )
         except Exception as exc:
             logger.debug("decision event recording failed (non-blocking): %s", exc)
+
+    def _transition_event(self, agent_id: str, state: dict, field_path: str, value: Any,
+                          transition: dict | None = None) -> dict | None:
+        """The phase_transition event of this write, or None when no phase moves."""
+        before = state.get("core_identity", {}).get("current_phase")
+        if field_path != "core_identity.current_phase" or value == before:
+            return None
+        extra = dict(transition or {})
+        actor = extra.pop("actor", agent_id)
+        # `mas sync` recognises the event by from_phase, so it adds none.
+        payload = {**extra, "from_phase": before, "to_phase": value,
+                   "phase": value, "actor": actor}
+        return {"agent_id": actor, "action_type": "phase_transition",
+                "intent": f"Phase transition: {before} -> {value}", "payload": payload}
+
+    def _save_with_transition(self, state: dict, event: dict | None) -> None:
+        """Save; an unmigrated project records the phase event after the write."""
+        if self._save(state, event) or not event:
+            return
+        try:
+            from core.engine.event_recorder import EventRecorder
+
+            EventRecorder().record_simple(
+                project_id=self.project_id,
+                actor=event["agent_id"],
+                action_type=event["action_type"],
+                intent=event["intent"],
+                phase=event["payload"]["phase"],
+                payload=event["payload"],
+            )
+        except Exception as exc:
+            logger.warning("phase event of %s was not recorded: %s", self.project_id, exc)
 
     def system_append(self, section: str, field: str, item: Any) -> WriteResult:
         """Internal system append — bypasses agent authorization check for system-owned fields."""

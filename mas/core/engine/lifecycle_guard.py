@@ -707,6 +707,40 @@ def approve_plan(
     return path
 
 
+def check_intake_complete(mode: str, project_dir: Path,
+                          shared_state: dict | None) -> GuardResult:
+    """Refuse to leave or close from intake while a required intake field is missing."""
+    from core.engine.intake_checker import NONE_ANSWERS, missing_intake_fields
+
+    missing = missing_intake_fields(mode, shared_state or {}, project_dir)
+    if not missing:
+        return GuardResult(passed=True)
+    hint = ("Record each in project_definition (scope lists: scope.inclusions and "
+            "scope.exclusions), in project_definition.clarified_specification, or under "
+            "'specification:' in intake/clarified_spec.yaml")
+    none_ok = [name for name in missing if name in NONE_ANSWERS]
+    if none_ok:
+        hint += f"; write 'none' where there is nothing to state for {', '.join(none_ok)}"
+    finding = f"missing intake fields: {', '.join(missing)}"
+    return GuardResult(passed=False, violations=[{
+        "invariant": "intake-fields-incomplete",
+        "finding": finding,
+        "hint": hint,
+        "detail": f"{finding}. {hint}",
+        "severity": "block",
+    }])
+
+
+def intake_close_findings(shared_state: dict, project_dir: Path) -> list:
+    """The intake gate as close preflight findings, for a project still in intake."""
+    from core.engine.close_preflight import Finding
+
+    if (shared_state.get("core_identity") or {}).get("current_phase") != "intake":
+        return []
+    gate = check_intake_complete(_project_mode(shared_state), project_dir, shared_state)
+    return [Finding(v["invariant"], v["finding"], v["hint"]) for v in gate.violations]
+
+
 def check_phase_transition(
     *,
     phase: str,
@@ -717,7 +751,7 @@ def check_phase_transition(
     shared_state: dict | None = None,
     check_artifacts: bool = True,
 ) -> GuardResult:
-    """Apply the shared exit-artifact, plan-approval and execution-entry transition contract.
+    """Apply the shared exit-artifact, intake, plan-approval and execution-entry contract.
 
     The autonomous loop writes a phase's documents after it advances, so it passes
     check_artifacts=False; every other rule is the same for both paths.
@@ -728,6 +762,8 @@ def check_phase_transition(
         warnings = list(artifact_result.warnings)
     else:
         violations, warnings = [], []
+    if phase == "intake":
+        violations.extend(check_intake_complete(mode, project_dir, shared_state).violations)
     if target_phase == "execution":
         for result in (
             check_plan_approval(project_dir, mode, shared_state),

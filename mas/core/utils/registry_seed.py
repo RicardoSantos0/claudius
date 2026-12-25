@@ -548,9 +548,23 @@ def _prune_codebase(conn: sqlite3.Connection, root: Path) -> int:
     return len(stale)
 
 
-def seed(db_path: Path = DB_PATH, root: Path = ROOT) -> dict:
-    """Seed all registry tables. Returns counts per table."""
+def default_db_path() -> Path:
+    """The store the registry lives in: the configured database, else DB_PATH.
+
+    A caller that moved `log_helpers.DB_PATH` moves the registry with the events.
+    """
+    from core.engine.store_guard import configured_db_path
+    from core.utils import log_helpers
+
+    if log_helpers.DB_PATH != log_helpers.DEFAULT_DB_PATH:
+        return Path(log_helpers.DB_PATH)
+    return configured_db_path() or DB_PATH
+
+
+def seed(db_path: Path | None = None, root: Path = ROOT) -> dict:
+    """Seed all registry tables of `db_path` (default_db_path()). Returns counts per table."""
     from core.utils.log_helpers import init_db
+    db_path = db_path or default_db_path()
     init_db(db_path=db_path)
     with _get_connection(db_path) as conn:
         agents_count = _seed_agents(conn, root)

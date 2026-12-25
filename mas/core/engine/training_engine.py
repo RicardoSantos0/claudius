@@ -8,6 +8,9 @@ Proposal lifecycle:
   pending → approved → applied
            → rejected (can be resubmitted with new evidence)
 
+When evaluation/PROCESS_FINDINGS.yaml exists, analyze builds its candidates on
+the findings and labels the metric-derived ones "score-only".
+
 Backlog: roster/training_backlog.yaml
 Training brief (per project): projects/{pid}/training/training_brief.yaml
 
@@ -20,6 +23,8 @@ CLI usage:
 
 from __future__ import annotations
 
+import hashlib
+import re
 import sys
 import logging
 import uuid
@@ -97,6 +102,18 @@ NON_ACTIONABLE_FINDINGS = frozenset({
 
 PROPOSAL_STATUSES = {"pending", "approved", "rejected", "applied", "deferred"}
 
+# Process findings: went_badly of these severities becomes a candidate.
+FINDING_PRIORITY = {"critical": 5, "high": 4, "medium": 3}
+MINOR_SEVERITIES = frozenset({"low", "info"})
+
+_METRIC_IN_DESCRIPTION = re.compile(
+    r"(?:[Mm]etric '|Improvement area identified: )(\w+)")
+_NAMES_A_RELEASE = re.compile(r"\brelease \d", re.I)
+_RELEASE_DID_NOT = re.compile(
+    r"\b(?:not|no|never|until|before|waiting for|pending)\b[\w ]{0,15}\brelease \d"
+    r"|\brelease \d+ (?:did|does|will) not", re.I)
+_COMPONENT_FILE = re.compile(r"[\w./-]+\.(?:py|md|ya?ml|toml|json|sh|ps1)\b")
+
 
 # ---------------------------------------------------------------------------
 # Data classes
@@ -120,6 +137,7 @@ class TrainingProposal:
     original_proposal_id: str = ""  # if resubmission
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     project_ids: list[str] = field(default_factory=list)
+    basis: str = ""                 # "finding" | "score-only"; set only when findings were read
 
 
 # ---------------------------------------------------------------------------
@@ -161,13 +179,16 @@ class TrainingEngine:
 
         # D6: load backlog once for deduplication check
         existing_backlog = self.load_backlog().get("proposals", [])
+        changed, notes = _suppressed_metrics(report_data, existing_backlog)
+        for note in notes:
+            logger.warning(note)
 
         # --- 1. Project metrics below threshold ---
         for m in report_data.get("project_metrics", []):
             score = float(m.get("score", 100))
             metric = m.get("metric", "unknown")
             # D2: skip not_applicable metrics (projects without live execution evidence)
-            if m.get("mode") == "not_applicable":
+            if m.get("mode") == "not_applicable" or metric in changed:
                 continue
             if score < LOW_THRESHOLD:
                 ptype = self._metric_to_proposal_type(metric, score)
@@ -250,6 +271,8 @@ class TrainingEngine:
         # --- 4. Improvement areas from recommendations ---
         recs = report_data.get("recommendations", {}) or {}
         for area in recs.get("improvement_areas", []):
+            if area in changed:
+                continue
             description = f"Improvement area identified: {area}"
             if self._is_duplicate(description, existing_backlog):
                 continue
@@ -292,13 +315,18 @@ class TrainingEngine:
         metric_scores: dict[str, list[tuple[float, str, str]]] = defaultdict(list)
             # metric → [(score, report_id, project_id)]
 
+        backlog = self.load_backlog().get("proposals", [])
+
         # Collect per-report proposals + gather metric data
         for i, report in enumerate(reports):
             pid = project_ids[i] if i < len(project_ids) else report.get("project_id", "unknown")
             per_report = self.analyze_evaluation_report(report, project_id=pid)
             all_proposals.extend(per_report)
 
+            changed, _ = _suppressed_metrics(report, backlog)
             for m in report.get("project_metrics", []):
+                if m.get("metric") in changed:
+                    continue
                 score = float(m.get("score", 100))
                 metric_scores[m.get("metric", "unknown")].append(
                     (score, report.get("report_id", "unknown"), pid)
@@ -343,10 +371,11 @@ class TrainingEngine:
     # ------------------------------------------------------------------
 
     def prioritize(self, proposals: list[TrainingProposal]) -> list[TrainingProposal]:
-        """Sort proposals: higher priority first, systemic before non-systemic, newer evidence."""
+        """Sort proposals: score-only last, then higher priority, systemic, evidence met."""
         return sorted(
             proposals,
             key=lambda p: (
+                p.basis == "score-only",
                 -p.priority,
                 not p.systemic,              # systemic first within same priority
                 not p.minimum_evidence_met,  # evidence-met first
@@ -362,6 +391,7 @@ class TrainingEngine:
         project_id: str,
         proposals: list[TrainingProposal],
         project_dir: Path,
+        notes: Optional[list[str]] = None,
     ) -> Path:
         """Write training brief to projects/{pid}/training/training_brief.yaml."""
         brief_dir = project_dir / "training"
@@ -386,6 +416,9 @@ class TrainingEngine:
                 "until Master Orchestrator approves each proposal individually."
             ),
         }
+
+        if notes:
+            brief["notes"] = notes
 
         path = brief_dir / "training_brief.yaml"
         with open(path, "w") as f:
@@ -730,11 +763,264 @@ class TrainingEngine:
 
 
 # ---------------------------------------------------------------------------
+# Process findings
+# ---------------------------------------------------------------------------
+
+def _when(value: object) -> Optional[datetime]:
+    """A time from a file, taken as UTC where it names no zone; None if unreadable."""
+    try:
+        when = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _close_time(project_dir: Path) -> Optional[str]:
+    try:
+        text = (project_dir / "CLOSED.md").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    found = re.search(r"^- closed_at: (\S+)", text, re.M)
+    return found.group(1) if found else None
+
+
+def _release_changed_metrics(backlog: list[dict]) -> dict[str, Optional[datetime]]:
+    """
+    Metrics whose rejected backlog entry says a release has since changed them,
+    each with the latest time of such a rejection (None if none is dated).
+    """
+    changed: dict[str, Optional[datetime]] = {}
+    for entry in backlog:
+        reason = str(entry.get("rejection_reason") or "")
+        if (entry.get("status") == "rejected" and _NAMES_A_RELEASE.search(reason)
+                and not _RELEASE_DID_NOT.search(reason)):
+            found = _METRIC_IN_DESCRIPTION.search(str(entry.get("description", "")))
+            if found:
+                metric, at = found.group(1), _when(entry.get("rejected_at"))
+                known = changed.get(metric)
+                changed[metric] = max(known, at) if known and at else known or at
+    return changed
+
+
+def _suppressed_metrics(report_data: dict, backlog: list[dict]) -> tuple[set[str], list[str]]:
+    """
+    Low metrics of this report that were measured before the rejection naming
+    their fix. A later measurement is new evidence, and so is an undated one.
+    """
+    fixed = _release_changed_metrics(backlog)
+    low = [m.get("metric") for m in report_data.get("project_metrics", [])
+           if m.get("mode") != "not_applicable"
+           and float(m.get("score", 100)) < LOW_THRESHOLD]
+    low += (report_data.get("recommendations") or {}).get("improvement_areas", [])
+    reported = _when(report_data.get("timestamp"))
+
+    suppressed, notes = set(), []
+    for metric in dict.fromkeys(m for m in low if m in fixed):
+        if reported is None:
+            notes.append(f"{metric}: not suppressed, the report has no date "
+                         "and the project has no close time")
+        elif fixed[metric] is None:
+            notes.append(f"{metric}: not suppressed, the rejected backlog entry has no date")
+        elif reported < fixed[metric]:
+            suppressed.add(metric)
+    return suppressed, notes
+
+
+def _files(text: object) -> set[str]:
+    """File names in a component or target string (a skill keeps its folder)."""
+    names = set()
+    for path in _COMPONENT_FILE.findall(str(text or "")):
+        parts = path.split("/")
+        names.add("/".join(parts[-2:]) if parts[-1] == "SKILL.md" else parts[-1])
+    return names
+
+
+def _read_findings(path: Path) -> tuple[list[dict], list[str]]:
+    """Read a findings file of any shape. Returns (findings, what could not be read)."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        return [], [f"{path}: not readable ({type(exc).__name__})"]
+    raw = data.get("findings") if isinstance(data, dict) else data
+    if not isinstance(raw, list):
+        return [], [f"{path}: no list of findings"]
+
+    findings, notes, assumed = [], [], []
+    for n, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            notes.append(f"entry {n}: not a mapping, skipped")
+            continue
+        fid = str(item.get("finding_id") or item.get("id") or "")
+        if not fid:
+            fid = f"finding-{n}"
+            notes.append(f"{fid}: no id, numbered by position")
+        polarity = str(item.get("polarity") or "").strip().lower()
+        if not polarity:
+            polarity = "went_badly"
+            assumed.append(fid)
+        severity = str(item.get("severity") or "").strip().lower()
+        if polarity not in ("went_badly", "went_well"):
+            notes.append(f"{fid}: unknown polarity '{polarity}', skipped")
+            continue
+        if polarity == "went_badly" and severity not in FINDING_PRIORITY:
+            if severity not in MINOR_SEVERITIES:
+                notes.append(f"{fid}: no usable severity ('{severity}'), skipped")
+            continue
+        evidence = item.get("evidence") or []
+        component = str(item.get("mas_component") or "")
+        agent = str(item.get("related_agent") or "")
+        findings.append({
+            "id": fid,
+            "polarity": polarity,
+            "severity": severity,
+            "category": str(item.get("category") or "").strip().lower(),
+            "text": " ".join(str(item.get("description") or item.get("title") or "").split()),
+            "evidence": [str(e) for e in (evidence if isinstance(evidence, list) else [evidence])],
+            "component": component,
+            "files": _files(component),
+            "agent": agent,
+        })
+    if assumed:
+        notes.append(f"no polarity, read as went_badly: {', '.join(assumed)}")
+    return findings, notes
+
+
+def _matches(finding: dict, category: str, files: set[str]) -> bool:
+    """Same component, and the same category where both sides record one."""
+    return bool(finding["files"] & files) and (
+        not category or not finding["category"] or category == finding["category"])
+
+
+def _words(text: str) -> set[str]:
+    """Words of four letters or more; shorter ones ("mas", "and") say nothing."""
+    return {w for w in re.findall(r"[a-z]+", text.lower()) if len(w) > 3}
+
+
+def _second_signal(finding: dict, entry: dict) -> bool:
+    """
+    A backlog entry with no category needs more than the shared file: it targets
+    the finding's agent, or its title or description (file paths left out) holds
+    a word of the finding's category.
+    """
+    if finding["agent"] not in ("", "system") and finding["agent"] == entry.get("target_agent"):
+        return True
+    text = f"{entry.get('title') or ''} {entry.get('description') or ''}"
+    return bool(_words(finding["category"]) & _words(_COMPONENT_FILE.sub(" ", text)))
+
+
+def _recurrences(finding: dict, project_id: str, backlog: list[dict],
+                 others: list[tuple[str, dict]]) -> list[str]:
+    """Backlog entries and other projects' findings naming the same component."""
+    cited = []
+    for entry in backlog:
+        origin = [*(entry.get("project_ids") or []), entry.get("source_project"),
+                  *(entry.get("evidence") or [])]
+        if (entry.get("status") != "rejected" and project_id not in origin
+                and _matches(finding, str(entry.get("category") or "").lower(),
+                             _files(entry.get("target_artifact")))
+                and (entry.get("category") or _second_signal(finding, entry))):
+            cited.append(str(entry.get("proposal_id")))
+    cited += [f"{pid}:{other['id']}" for pid, other in others
+              if other["polarity"] == "went_badly"
+              and _matches(finding, other["category"], other["files"])]
+    # An agent name alone is too coarse to match the backlog.
+    if not finding["files"] and finding["agent"] and finding["category"]:
+        cited += [f"{pid}:{other['id']}" for pid, other in others
+                  if other["polarity"] == "went_badly"
+                  and (other["agent"], other["category"]) == (finding["agent"], finding["category"])]
+    return cited
+
+
+def _finding_proposal(finding: dict, project_id: str, cited: list[str]) -> TrainingProposal:
+    agent = finding["agent"]
+    agent_file = re.search(r"agents/(\w+)\.md", finding["component"])
+    if not agent and agent_file:
+        agent = agent_file.group(1)
+    paths = _COMPONENT_FILE.findall(finding["component"])
+    artifact = paths[0] if paths else (f"agents/{agent}.md" if agent else finding["component"])
+    component = finding["component"] or (f"agent {agent}" if agent else "not recorded")
+    well = finding["polarity"] == "went_well"
+    ptype = ("codify_or_leave" if well else
+             "governance_failure" if finding["category"] == "governance" else
+             "efficiency_improvement")
+    systemic = bool(cited) and not well
+    description = f"Finding {finding['id']} [{component}]: {finding['text']}"
+    if systemic:
+        description += f" Recurs: {', '.join(cited)}."
+    # A fixed id, so that a second run adds nothing to the backlog.
+    digest = hashlib.sha256(f"{project_id}/{finding['id']}".encode()).hexdigest()[:8]
+    return TrainingProposal(
+        proposal_id=f"prop-find-{digest}",
+        proposal_type=ptype,
+        priority=1 if well else min(FINDING_PRIORITY[finding["severity"]] + systemic, 5),
+        target_agent=agent or "system",
+        target_artifact=artifact,
+        description=description,
+        recommended_change=(
+            f"Codify or leave: decide whether the practice in {finding['id']} becomes a rule."
+            if well else
+            f"Address finding {finding['id']} at {component}; the trainer writes the change."
+        ),
+        evidence=[finding["id"], *finding["evidence"], *(cited if systemic else [])],
+        tradeoffs="Not assessed by the engine.",
+        minimum_evidence_met=bool(finding["evidence"]),
+        systemic=systemic,
+        project_ids=[project_id],
+        basis="finding",
+    )
+
+
+def analyze_with_findings(
+    engine: "TrainingEngine",
+    report_data: dict,
+    project_id: str,
+    project_dir: Path,
+    projects_root: Path,
+) -> tuple[list[TrainingProposal], list[str]]:
+    """
+    Candidates from evaluation/PROCESS_FINDINGS.yaml and from the report's scores.
+    With no findings file the result is the report analysis alone, unlabelled.
+    A report with no timestamp is dated by the project's close time.
+    """
+    if _when(report_data.get("timestamp")) is None:
+        report_data = {**report_data, "timestamp": _close_time(project_dir)}
+    proposals = engine.analyze_evaluation_report(report_data, project_id=project_id)
+    notes = []
+    if report_data.get("project_metrics") or report_data.get("recommendations"):
+        backlog = engine.load_backlog().get("proposals", [])
+        notes = _suppressed_metrics(report_data, backlog)[1]
+    relative = Path("evaluation") / "PROCESS_FINDINGS.yaml"
+    if not (project_dir / relative).exists():
+        return proposals, notes
+
+    findings, unread = _read_findings(project_dir / relative)
+    notes += unread
+    if not findings:
+        return proposals, notes
+
+    others = []
+    for depth in ("*", "*/*"):   # projects may sit in family folders
+        for path in sorted(projects_root.glob(f"{depth}/{relative.as_posix()}")):
+            pid = path.parent.parent.name
+            if pid != project_dir.name:
+                others += [(pid, f) for f in _read_findings(path)[0]]
+    backlog = engine.load_backlog().get("proposals", [])
+
+    for p in proposals:
+        p.basis = "score-only"
+    proposals = [
+        _finding_proposal(f, project_id, _recurrences(f, project_id, backlog, others))
+        for f in findings
+    ] + proposals
+    return proposals, notes
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 def _proposal_to_dict(p: TrainingProposal) -> dict:
-    return {
+    d = {
         "proposal_id": p.proposal_id,
         "proposal_type": p.proposal_type,
         "priority": p.priority,
@@ -752,6 +1038,9 @@ def _proposal_to_dict(p: TrainingProposal) -> dict:
         "created_at": p.created_at,
         "project_ids": p.project_ids,
     }
+    if p.basis:
+        d["basis"] = p.basis
+    return d
 
 
 def _count_by(proposals: list[TrainingProposal], attr: str) -> dict:
@@ -832,9 +1121,9 @@ def _cli_analyze(args: list[str]) -> None:
                    help="projects folder (default: the configured one; family folders are searched)")
     ns = p.parse_args(args)
 
-    from core.utils.config import resolve_project_dir
-    project_dir = resolve_project_dir(
-        ns.project_id, Path(ns.projects_root) if ns.projects_root else None)
+    from core.utils.config import get_projects_dir, resolve_project_dir
+    projects_root = Path(ns.projects_root) if ns.projects_root else None
+    project_dir = resolve_project_dir(ns.project_id, projects_root)
     report_path = project_dir / "evaluation" / "evaluation_report.yaml"
 
     if not report_path.exists():
@@ -845,8 +1134,10 @@ def _cli_analyze(args: list[str]) -> None:
         report_data = yaml.safe_load(f)
 
     engine = TrainingEngine()
-    proposals = engine.analyze_evaluation_report(report_data, project_id=ns.project_id)
-    brief_path = engine.produce_training_brief(ns.project_id, proposals, project_dir)
+    proposals, notes = analyze_with_findings(
+        engine, report_data, ns.project_id, project_dir, projects_root or get_projects_dir())
+    brief_path = engine.produce_training_brief(
+        ns.project_id, proposals, project_dir, **({"notes": notes} if notes else {}))
     added = engine.update_backlog(proposals)
 
     print(f"Analysis complete: {len(proposals)} proposal(s) produced.")
@@ -854,7 +1145,11 @@ def _cli_analyze(args: list[str]) -> None:
     print(f"Backlog: {added} new proposal(s) added.")
     for p in engine.prioritize(proposals):
         prefix = "[SYSTEMIC]" if p.systemic else ""
+        if p.basis == "score-only":
+            prefix += "[score-only]"
         print(f"  P{p.priority} {prefix} [{p.proposal_type}] {p.description[:80]}...")
+    for note in notes:
+        print(f"Note: {note}")
 
 
 def _cli_backlog(args: list[str]) -> None:
