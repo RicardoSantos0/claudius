@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-from core.utils.log_helpers import DB_PATH, connect_readonly
+from core.utils.log_helpers import connect_readonly
 
 
 ROUTE_TELEMETRY_COLUMNS: tuple[str, ...] = (
@@ -256,37 +256,44 @@ def query_routes(
 class RouteTelemetryStore:
     """Store and aggregate a strict allowlist of route-call metadata."""
 
-    def __init__(self, db_path: str | Path = DB_PATH) -> None:
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._ensure_schema()
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        if db_path is None:
+            from core.utils.registry_seed import default_db_path
 
-    def _connect(self) -> sqlite3.Connection:
+            db_path = default_db_path()
+        self.db_path = Path(db_path)
+        # Only a write creates the file: see record() and aggregate().
+        if self.db_path.is_file():
+            with self._connect() as conn:
+                self._ensure_schema(conn)
+
+    def _connect(self, target: str | None = None) -> sqlite3.Connection:
         from core.utils.log_helpers import _ClosingConnection
 
-        return sqlite3.connect(str(self.db_path), factory=_ClosingConnection)
+        return sqlite3.connect(target or str(self.db_path), factory=_ClosingConnection)
 
-    def _ensure_schema(self) -> None:
+    def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         # Deliberately migrate only this table. Legacy databases may have older
         # event-table shapes that the general runtime initializer must not touch.
-        with self._connect() as conn:
-            conn.executescript(ROUTE_TELEMETRY_SQL)
-            existing = {
-                str(row[1])
-                for row in conn.execute("PRAGMA table_info(route_telemetry)")
-            }
-            for name, sql_type in _MIGRATION_COLUMNS.items():
-                if name not in existing:
-                    conn.execute(
-                        f"ALTER TABLE route_telemetry ADD COLUMN {name} {sql_type}"
-                    )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_route_telemetry_stable_prefix "
-                "ON route_telemetry(stable_prefix_sha256)"
-            )
+        conn.executescript(ROUTE_TELEMETRY_SQL)
+        existing = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(route_telemetry)")
+        }
+        for name, sql_type in _MIGRATION_COLUMNS.items():
+            if name not in existing:
+                conn.execute(
+                    f"ALTER TABLE route_telemetry ADD COLUMN {name} {sql_type}"
+                )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_route_telemetry_stable_prefix "
+            "ON route_telemetry(stable_prefix_sha256)"
+        )
 
     def record(self, metadata: Mapping[str, Any]) -> int:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
+            self._ensure_schema(conn)
             return self.record_on(conn, metadata)
 
     def record_on(self, conn: sqlite3.Connection, metadata: Mapping[str, Any]) -> int:
@@ -321,7 +328,10 @@ class RouteTelemetryStore:
             clauses.append("profile = ?")
             params.append(profile)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._connect() as conn:
+        missing = not self.db_path.is_file()  # an empty answer, and no new file
+        with self._connect(":memory:" if missing else None) as conn:
+            if missing:
+                self._ensure_schema(conn)
             row = conn.execute(
                 f"""
                 SELECT COUNT(*) AS route_count,

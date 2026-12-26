@@ -32,35 +32,102 @@ these overrides. The selected surface/catalog determines the concrete provider.
 Each route records a unique `dispatch_id`, ordered approved candidates, selected
 index, reason, and receipt requirement. The Anthropic reasoning chain is:
 
-1. `anthropic/claude-opus-5-5`;
-2. `anthropic/claude-opus-5`, only after `model_unavailable` or `refusal`.
+1. `anthropic/opus`;
+2. the previous version of `opus`, only after `model_unavailable` or `refusal`.
 
-Fable 5.1 is in no default route, because it draws on usage credits: it runs
-only through a complete override pair (`--provider anthropic --model
-claude-fable-5-1`, or `MAS_REASONING_PROVIDER` with `MAS_REASONING_MODEL`).
-The Anthropic standard tier is `claude-sonnet-5-5` and economy `claude-haiku-5-5`.
+When the primary is an exact ID, for example one set by `MAS_REASONING_MODEL`, a
+fallback of its own family launches and accepts only versions below it, so a pin
+on `claude-opus-5-5` allows 5.5 and then 5, and one on `gpt-6.2-sol` allows 6.2
+and then 6.1. If nothing lies below, there is no fallback. A pin of another
+family leaves the fallback as configured, and keeps a previous-version fallback
+below the newest known version. A candidate that would launch the same model as
+an earlier one is dropped, so no route calls one model twice.
 
-The OpenAI and Codex reasoning chain is `openai/gpt-6-astra`, then
-`openai/gpt-6.1-sol` on the same two failure classes. Standard is `gpt-6.1-sol`
-and economy `gpt-6-luna`; the GPT-5.6 family has left OpenAI's current lineup.
-Gemini runs `gemini-3.8-flash` then `gemini-3.6-flash` for reasoning,
-`gemini-3.6-flash` for standard and `gemini-3.5-flash-lite` for economy; 3.7 Flash
-now routes to 3.8 Flash. IDs were revalidated against each provider's
-documentation on 2026-10-13.
+Default routes name a model family, never a version, because vendors release new
+versions more often than the catalogs are reviewed:
+
+| Catalog | Reasoning | Standard | Economy |
+|---|---|---|---|
+| Anthropic | `opus`, then the previous `opus` | `sonnet` | `haiku` |
+| OpenAI and Codex | `astra`, then `sol` | `sol` | `luna` |
+| Gemini / LiteLLM | `flash`, then the previous `flash` | `flash` | `flash-lite` |
+
+Fable is declared as a family but is in no default route, because it draws on usage
+credits: it runs only through a complete override pair (`--provider anthropic
+--model fable`, or `MAS_REASONING_PROVIDER` with `MAS_REASONING_MODEL`). The known
+versions were checked against each provider's documentation on 2026-12-26.
 
 Constrain a client or subscription plan before launch:
 
 ```powershell
 mas prompt <project-id> product_manager_agent --surface claude `
-  --exclude-model claude-opus-5-5 --json
+  --exclude-model claude-opus-5-6 --json
 mas prompt <project-id> project_manager_agent --surface claude `
-  --available-model claude-opus-5 --json
+  --available-model opus --json
 ```
 
-`MAS_AVAILABLE_MODELS` and `MAS_EXCLUDED_MODELS` provide comma-separated
-environment equivalents. MAS fails closed when no candidate remains.
+The equivalent environment constraints are `MAS_AVAILABLE_MODELS` and
+`MAS_EXCLUDED_MODELS` as comma-separated family names or model IDs, with or
+without `provider/`. For an exact candidate, a date, `[1m]` or the API prefix on
+either side is ignored, so excluding `claude-opus-5-6` also excludes a pin on
+`claude-opus-5-6[1m]`. Excluding one version refuses its receipt and skips it when
+MAS chooses what to launch; when the excluded version could be the one a family
+alias resolves to, the `claude` surface launches an ID instead. Excluding a
+family name removes the whole family. A family candidate that the available list
+leaves without a version is neither called nor accepted; an unavailable exact
+fallback stays in the route. MAS fails closed when no candidate remains.
+
 Autonomous dispatch does not cross models for rate limits, transient faults,
 authorization failures, or unclassified errors.
+
+## Model families
+
+Each catalog declares its families once, under `families`: the form of an ID and
+the known versions, newest first. That list is the only place a version appears
+in the default configuration. A model that is not a family name names one exact
+version, in configuration, environment variables, `--model` and stored
+dispatches, so Ollama tags and Copilot and Antigravity ids launch unchanged.
+
+What is launched depends on who makes the call:
+
+| Caller | Launched |
+|---|---|
+| `claude` surface | the family name, which Claude Code resolves to the newest version |
+| `codex` surface | the newest listed version in `~/.codex/models_cache.json` (or `$CODEX_HOME`), else the first known one |
+| `mas run` and the live canary | the newest version in the provider's model list, read once per process, else the first known one |
+| other surfaces and previews | the first known version |
+
+A version named with `--available-model` or `MAS_AVAILABLE_MODELS` can be newer
+than the known list. It is launched when no other allowed version remains, and
+its `model_source` is then `available_models`.
+
+Versions compare as numbers, so 6.10 is newer than 6.9. Previews, dated
+snapshots and variants such as `-fast` are never chosen. Gemini calls go through
+LiteLLM, which offers no model list, so they launch the first known version. The
+route records the ID launched and its `model_source`.
+
+A receipt is accepted when the reported model belongs to an approved family of
+the same provider, and it records the exact version as reported. The match is
+anchored: for `opus`, `claude-opus-5-6` and a later `claude-opus-6` pass, while
+`opus`, `claude-opus-5-6-fast` and a Fable model are refused. Each dispatch stores
+what it accepts, so a later configuration change does not alter a verdict.
+
+An accepted version may carry one trailing snapshot date, `-YYYYMMDD` or
+`-YYYY-MM-DD`, or the `[1m]` that Claude Code appends on the Anthropic provider.
+The receipt records the name as reported, and an exclusion of the version refuses
+these forms too. An exclusion written with a date, `[1m]` or both means the
+version. MAS never launches them, and listing a dated ID, in a provider list or as
+available, does not make its version launchable. A date without a version is
+refused, as are `-fast` and `-preview` with or without a date.
+
+An exact model without a date reads the same suffixes: a pin on `claude-opus-5-5`,
+with or without `[1m]`, accepts that version bare, with one date or with `[1m]`,
+because these are the same model. It accepts no other version, although the
+fallback of an environment pin accepts versions below it, as described under the
+fallback contract. A model pinned with a date accepts only itself; its ceiling,
+exclusion and availability are those of its version, with or without `[1m]`. The
+rule is applied when the receipt is read, so a dispatch stored earlier with an
+exact model gains it too.
 
 ## Provider catalogs and lifecycle
 
@@ -85,8 +152,8 @@ mas model-canary --all                     # preview every configured route
 mas model-canary --catalog openai --live   # explicit bounded call
 ```
 
-Live canaries use a fixed prompt and require the provider to report the exact
-requested model identity. Missing credentials skip cleanly. Missing or mismatched
+Live canaries use a fixed prompt and require the provider to report a model that the
+route approves. Missing credentials skip cleanly. Missing or mismatched
 identity fails closed. Credentials, prompt/response content, and arbitrary provider
 payloads are never persisted.
 
@@ -138,7 +205,7 @@ before `advance_phase` or `delegate`:
 ```powershell
 mas ingest <project-id> --agent product_manager_agent `
   --dispatch-id <id> --reported-provider anthropic `
-  --reported-model claude-opus-5-5 --verification-source client < response.txt
+  --reported-model <exact-model-id> --verification-source client < response.txt
 ```
 
 MCP clients pass the same fields to `mas_ingest`. An incomplete, mismatched,
@@ -150,6 +217,7 @@ persisted selection remain compatible. Autonomous `mas run` is
 Claude Code custom-agent invocation should pass the envelope model explicitly.
 The `CLAUDE_CODE_SUBAGENT_MODEL` environment setting has higher precedence than
 per-invocation and frontmatter settings, so the receipt remains necessary.
+The envelope lists `accepted_families` beside `accepted_models`.
 
 Agent prompt frontmatter uses `model: inherit` and `model_profile: auto`, and
 `scripts/validate_agents.py` refuses any pinned value. The canonical registry

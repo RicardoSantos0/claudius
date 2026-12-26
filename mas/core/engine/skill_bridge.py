@@ -18,7 +18,13 @@ from pathlib import Path
 import yaml
 
 from core.paths import mas_root
-from core.utils.registry_seed import load_frontmatter, skill_identity, split_frontmatter
+from core.utils.log_helpers import connect_readonly
+from core.utils.registry_seed import (
+    default_db_path,
+    load_frontmatter,
+    skill_identity,
+    split_frontmatter,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,12 +33,6 @@ try:
     _tc = _TokenCounter()
 except ImportError:
     _tc = None  # type: ignore
-
-try:
-    from core.utils.log_helpers import DB_PATH as _DB_PATH, _get_connection as _db_connect
-except Exception:
-    _DB_PATH = None  # type: ignore
-    _db_connect = None  # type: ignore
 
 ROOT = mas_root()  # mas/
 REPO_ROOT = ROOT.parent                    # repo root (holds skills/)
@@ -255,10 +255,8 @@ class SkillBridge:
 
     def _db_skills(self) -> list[dict]:
         """Query mas_skills table for active skills. Returns [] on any error."""
-        if _db_connect is None or _DB_PATH is None:
-            return []
         try:
-            with _db_connect(_DB_PATH) as conn:
+            with connect_readonly(default_db_path()) as conn:
                 rows = conn.execute(
                     "SELECT skill_id, name, description, trigger_pattern, skill_path, metadata"
                     " FROM mas_skills WHERE status = 'active'"

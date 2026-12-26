@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Any, Literal, Mapping
 
+from core.engine import model_families
 from core.utils.config import load_config
 
 ExecutionProfile = Literal["reasoning", "standard", "economy"]
@@ -62,6 +63,13 @@ class RouteSelection:
     enforcement_status: str
     verification_required: bool
     legacy_fallback: bool = False
+    model_source: str = "configured"
+
+    @property
+    def family(self) -> str | None:
+        """The family the selected route accepts; None for an exact model."""
+        selected = self.candidates[self.selected_candidate_index]
+        return (selected.get("accepts") or {}).get("family")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -105,6 +113,7 @@ class ExecutionProfileRouter:
         provider_catalog: str | None = None,
         available_models: list[str] | tuple[str, ...] | set[str] | None = None,
         excluded_models: list[str] | tuple[str, ...] | set[str] | None = None,
+        live: bool = False,
     ) -> RouteSelection:
         self._audit_persistence_policy()
         if bool(explicit_provider) != bool(explicit_model):
@@ -295,10 +304,6 @@ class ExecutionProfileRouter:
         )
         reasoning_effort = profile_target.get("reasoning_effort") if profile_target else None
         launch_template = list(profile_target.get("launch_args", []) if profile_target else [])
-        launch_args = [
-            str(value).format(provider=provider, model=model, profile=profile)
-            for value in launch_template
-        ]
         if surface_name == "opencode":
             surface_provider = (
                 profile_target.get("opencode_provider")
@@ -317,9 +322,6 @@ class ExecutionProfileRouter:
                 provider = str(surface_provider)
             if surface_model:
                 model = str(surface_model)
-        if surface_name == "opencode" and not launch_args:
-            selector = model if "/" in model else f"{provider}/{model}"
-            launch_args = ["-m", selector]
 
         candidates = self._candidate_chain(
             provider=provider,
@@ -338,34 +340,61 @@ class ExecutionProfileRouter:
         excluded = self._model_constraint(
             excluded_models, env_name="MAS_EXCLUDED_MODELS"
         )
-        selected_index, rejection = self._select_candidate(
-            candidates, available=available, excluded=excluded
-        )
+        selected_index: int | None = None
+        rejection: list[str] = []
+        for index, candidate in enumerate(candidates):
+            name = f"{candidate['provider']}/{candidate['model']}"
+            rule = model_families.catalog_families(
+                self.llm, str(candidate["provider"]), str(candidate["model"])
+            )
+            if rule:
+                candidate["accepts"] = rule
+                if "accepts" not in candidates[0]:
+                    below = model_families.ceiling(rule, candidates[0], candidate)
+                    if below:
+                        rule["below"] = below
+            refused = model_families.constrain(self.llm, candidate, available, excluded)
+            if not refused:
+                model_families.launch(
+                    candidate, "autonomous" if surface is None else surface_name, live
+                )
+                if candidate.get("excluded"):
+                    refused = "has no version left under the active constraints"
+                elif any(
+                    (earlier["provider"], earlier["model"])
+                    == (candidate["provider"], candidate["model"])
+                    for earlier in candidates[:index]
+                ):
+                    candidate["excluded"] = True
+                    refused = "repeats an earlier candidate"
+            if refused:
+                rejection.append(f"{name} {refused}")
+            elif selected_index is None:
+                selected_index = index
         if selected_index is None:
             details = "; ".join(rejection) or "all candidates were rejected"
             raise RouteConfigurationError(
                 f"no approved model candidate for {agent_id}/{profile}: {details}"
             )
+        selected = candidates[selected_index]
+        provider = str(selected["provider"])
+        model = str(selected["model"])
         if selected_index:
-            selected = candidates[selected_index]
-            provider = str(selected["provider"])
-            model = str(selected["model"])
             reasoning_effort = selected.get("reasoning_effort")
             source = "availability_fallback"
             reason = (
                 f"primary model {rejection[0]}; selected approved fallback "
                 f"{provider}/{model}"
             )
-            if surface_name == "opencode":
-                selector = model if "/" in model else f"{provider}/{model}"
-                launch_args = ["-m", selector]
-            elif launch_template:
-                # Re-render for the selected fallback; otherwise the client would be
-                # launched with the primary model that was just rejected.
-                launch_args = [
-                    str(value).format(provider=provider, model=model, profile=profile)
-                    for value in launch_template
-                ]
+        # Rendered from the selected candidate, so a client is never launched
+        # with a model that was just rejected.
+        launch_args = [
+            str(value).format(provider=provider, model=model, profile=profile)
+            for value in launch_template
+        ]
+        if surface_name == "opencode" and (selected_index or not launch_args):
+            selector = model if "/" in model else f"{provider}/{model}"
+            launch_args = ["-m", selector]
         selection_status = (
             "selected_primary" if selected_index == 0 else "selected_fallback"
         )
@@ -397,6 +426,7 @@ class ExecutionProfileRouter:
             enforcement_status=enforcement_status,
             verification_required=verification_required,
             legacy_fallback=legacy_fallback,
+            model_source=str(selected.get("model_source") or "configured"),
         )
 
     def build_manual_envelope(
@@ -409,6 +439,25 @@ class ExecutionProfileRouter:
         selection: RouteSelection,
         prompt_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        approved = [c for c in selection.candidates if not c.get("excluded")]
+        families = {
+            (c["provider"], c["accepts"]["family"]): {
+                "provider": c["provider"],
+                "family": c["accepts"]["family"],
+                "id_format": c["accepts"]["id"],
+                "excluded_versions": c["accepts"].get("exclude", []),
+                **(
+                    {"only_versions": c["accepts"]["only"]}
+                    if "only" in c["accepts"] else {}
+                ),
+                **(
+                    {"below_version": c["accepts"]["below"]}
+                    if "below" in c["accepts"] else {}
+                ),
+            }
+            for c in approved
+            if c.get("accepts")
+        }
         envelope = {
             "schema_version": "1.0",
             "kind": "mas_manual_execution",
@@ -422,16 +471,16 @@ class ExecutionProfileRouter:
                 "selection_status": selection.selection_status,
                 "verification_required": selection.verification_required,
                 "receipt_status": "pending" if selection.verification_required else "optional",
-                "accepted_models": [
-                    str(candidate["model"]) for candidate in selection.candidates
-                ],
+                "accepted_models": [str(candidate["model"]) for candidate in approved],
                 "accepted_routes": [
                     {
                         "provider": candidate["provider"],
                         "model": candidate["model"],
                     }
-                    for candidate in selection.candidates
+                    for candidate in approved
                 ],
+                # Any version of these families is accepted; report the exact ID.
+                "accepted_families": list(families.values()),
             },
             "enforcement": {
                 "capability": selection.enforcement_capability,
@@ -528,6 +577,25 @@ class ExecutionProfileRouter:
             return ""
         return ""
 
+    def record_canary_route(self, catalog_name: str) -> tuple[RouteSelection, str]:
+        """Select and record the route a live canary launches.
+
+        The audit gate comes first, because reading the provider's model list is
+        already a provider request.
+        """
+        def resolve(live: bool) -> RouteSelection:
+            return self.resolve(
+                "catalog_validator", "validation", explicit_profile="standard",
+                provider_catalog=catalog_name, live=live,
+            )
+
+        offline = resolve(False)
+        action_id = self.record_route_selection("mas-system", offline)
+        selection = resolve(True)
+        if selection.model != offline.model:
+            action_id = self.record_route_selection("mas-system", selection)
+        return selection, action_id
+
     def _candidate_chain(
         self,
         *,
@@ -583,6 +651,8 @@ class ExecutionProfileRouter:
             }
             if not candidate["model"]:
                 raise RouteConfigurationError("model fallback is missing model")
+            if item.get("version") == "previous":
+                candidate["previous"] = True
             if surface == "opencode":
                 candidate["provider"] = str(
                     item.get("opencode_provider")
@@ -610,29 +680,6 @@ class ExecutionProfileRouter:
                 return None
             values = raw.split(",")
         return {str(value).strip().lower() for value in values if str(value).strip()}
-
-    @staticmethod
-    def _select_candidate(
-        candidates: list[dict[str, Any]],
-        *,
-        available: set[str] | None,
-        excluded: set[str] | None,
-    ) -> tuple[int | None, list[str]]:
-        rejections: list[str] = []
-        for index, candidate in enumerate(candidates):
-            provider = str(candidate["provider"])
-            model = str(candidate["model"])
-            identifiers = {model.lower(), f"{provider}/{model}".lower()}
-            if excluded and identifiers & excluded:
-                rejections.append(f"{provider}/{model} is excluded by the active plan")
-                continue
-            if available is not None and not identifiers & available:
-                rejections.append(
-                    f"{provider}/{model} is unavailable in the active client/plan"
-                )
-                continue
-            return index, rejections
-        return None, rejections
 
     @staticmethod
     def should_fallback(
@@ -757,14 +804,18 @@ class ExecutionProfileRouter:
 
     def _legacy_model(self, agent_id: str) -> str:
         if agent_id == "master_orchestrator":
-            return str(os.getenv("MAS_MASTER_MODEL") or self.llm.get("master_model", "claude-opus-5-5"))
-        return str(os.getenv("MAS_DEFAULT_MODEL") or self.llm.get("default_model", "claude-sonnet-5-5"))
+            return str(os.getenv("MAS_MASTER_MODEL") or self.llm.get("master_model", "opus"))
+        return str(os.getenv("MAS_DEFAULT_MODEL") or self.llm.get("default_model", "sonnet"))
 
     def _profile_for_model(self, model: str | None) -> ExecutionProfile | None:
         if not model:
             return None
         for profile in VALID_PROFILES:
             if self._profile_target(profile)[1] == model:
+                return profile
+        for profile in VALID_PROFILES:
+            rule = model_families.catalog_families(self.llm, *self._profile_target(profile))
+            if rule and model_families.version_of(rule, model):
                 return profile
         return None
 

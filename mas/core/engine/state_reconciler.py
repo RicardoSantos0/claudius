@@ -32,7 +32,7 @@ from pathlib import Path
 
 import yaml
 
-from core.db import DB_PATH, _get_connection
+from core.db import _get_connection
 from core.utils.log_helpers import append_event
 
 from core.paths import mas_root
@@ -121,7 +121,7 @@ def describe_owner(project_id: str, owner: str) -> str:
     return f"{project_id}: owned by machine '{owner}'; run `mas sync` there."
 
 
-def reconcile_project(project_id: str, state: dict, db_path: Path = DB_PATH,
+def reconcile_project(project_id: str, state: dict, db_path: Path | None = None,
                       dry_run: bool = False) -> dict:
     """Synthesize missing canonical events for one project. Returns a summary dict.
 
@@ -132,8 +132,12 @@ def reconcile_project(project_id: str, state: dict, db_path: Path = DB_PATH,
     wf = state.get("workflow", {}) or {}
     decisions = (state.get("decisions", {}) or {}).get("decision_log", []) or []
 
-    with _get_connection(db_path) as conn:
-        existing = _existing_reconcile_keys(conn, project_id)
+    db_path = Path(db_path or active_db_path())
+    existing: set[str] = set()
+    if db_path.is_file():  # a dry run creates no store
+        with _get_connection(db_path) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='agent_events'").fetchone():
+                existing = _existing_reconcile_keys(conn, project_id)
 
     planned: list[tuple[str, str, str, dict]] = []
 
@@ -201,8 +205,8 @@ def reconcile_project(project_id: str, state: dict, db_path: Path = DB_PATH,
 
 def active_db_path() -> Path:
     """The configured SQLite store (an explicit path would bypass MAS_SQLITE_FALLBACK_URL)."""
-    from core.engine.store_guard import configured_db_path
-    return configured_db_path() or DB_PATH
+    from core.utils.registry_seed import default_db_path
+    return default_db_path()
 
 
 def migrated_row(project_id: str) -> dict | None:
@@ -275,7 +279,7 @@ def _authoritative_state(project_id: str, state_file: str) -> dict | None:
         return None
 
 
-def reconcile_all(db_path: Path = DB_PATH, dry_run: bool = False,
+def reconcile_all(db_path: Path | None = None, dry_run: bool = False,
                   projects_dir: Path | None = None) -> dict:
     """Reconcile every project with state (YAML, or a migrated SQL row). Returns a summary."""
     projects_dir = PROJECTS_DIR if projects_dir is None else projects_dir

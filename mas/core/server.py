@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from core.config import get_projects_dir, resolve_project_dir
-from core.utils.log_helpers import _get_connection, DB_PATH
+from core.utils.log_helpers import DB_PATH  # noqa: F401  (tests move this seam)
 from core.utils.wire_protocol import encode as wire_encode, decode as wire_decode
 from core.engine.metrics_engine import MetricsEngine
 from core.engine.training_engine import TrainingEngine, analyze_with_findings
@@ -607,6 +607,7 @@ def mas_model_catalogs() -> str:
             "validated_at": catalog.get("validated_at"),
             "provider": route.provider,
             "model": route.model,
+            "family": route.family,
         })
     return _yaml(rows)
 
@@ -638,10 +639,11 @@ def mas_model_canary(catalog_name: str, live: bool = False) -> str:
             "catalog": catalog_name,
             "provider": route.provider,
             "model": route.model,
+            "family": route.family,
             "status": "preview",
         })
 
-    route_action_id = router.record_route_selection("mas-system", route)
+    route, route_action_id = router.record_canary_route(catalog_name)
     route_selection = route.to_dict()
     route_selection["route_action_id"] = route_action_id
 
@@ -1395,8 +1397,11 @@ def mas_state_show(project_id: str) -> str:
 # --- Knowledge retrieval (authoritative DB index) --------------------------
 
 def _knowledge_query(sql: str, params: tuple):
+    from core.utils.log_helpers import connect_readonly
+    from core.utils.registry_seed import default_db_path
+
     try:
-        with _get_connection(DB_PATH) as conn:
+        with connect_readonly(default_db_path()) as conn:
             return conn.execute(sql, params).fetchall()
     except Exception:
         return None
@@ -1649,7 +1654,8 @@ def mas_close(project_id: str, force: bool = False, decision_id: str = "") -> st
     """Finalize a project through the same preflight as `mas close`. force=true closes
     past the preflight findings and needs decision_id, a logged decision that authorises
     it. `mas_close_preflight` lists the findings without closing. The close records the
-    commit, cleanliness and record-file hashes of each delivery tree (governed_paths)."""
+    commit, cleanliness and record-file hashes of each delivery tree (governed_paths; a
+    relative path is read from the repository root and recorded as absolute)."""
     return _run_cli("close", project_id, *(["--force"] if force else []),
                     *(["--decision", decision_id] if decision_id else []))
 

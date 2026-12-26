@@ -44,20 +44,21 @@ Manual clients separate route selection, application, receipt, and verification:
 # Use --surface codex|copilot|opencode|local as applicable.
 mas prompt {project_id} {agent_id} --surface claude --json
 
-# Select the approved Opus 5 fallback when Opus 5.5 is unavailable/not in the plan.
+# If the newest Opus is unavailable in the plan, exclude that exact version so an
+# earlier one is selected.
 mas prompt {project_id} {agent_id} --surface claude \
-  --exclude-model claude-opus-5-5 --json
+  --exclude-model {unavailable_model_id} --json
 
+# Report the exact model version, not the family name.
 mas ingest {project_id} --agent {agent_id} \
   --dispatch-id {dispatch_id} --reported-provider {provider} \
   --reported-model {actual_model} --verification-source client < response.txt
 ```
 
-Planning roles retain `reasoning`. In the Anthropic catalog that is Opus 5.5 first
-and Opus 5 only for declared unavailability/refusal, with Fable only on explicit
-request; in the OpenAI catalog it is
-GPT-6 Astra first and GPT-6.1 Sol on the same terms. Never switch for rate
-limits or generic errors, and never call a manual selection enforced without
+Planning roles retain `reasoning`. In the Anthropic catalog that is `opus`,
+its previous version only for declared unavailability/refusal, with Fable only on
+explicit request; in the OpenAI catalog, `astra` first and `sol` on the same terms.
+Never switch for rate limits or generic errors, and never call a manual selection enforced without
 execution evidence.
 
 ## Shared State Commands

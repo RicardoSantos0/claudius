@@ -18,6 +18,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 
+from core.engine import model_families
+
 
 @dataclass
 class IngestResult:
@@ -231,15 +233,12 @@ def verify_manual_dispatch(
             "model": selection.get("model"),
         }
     ]
-    accepted_routes = {
-        (
-            str(candidate.get("provider") or "").lower(),
-            str(candidate.get("model") or "").lower(),
-        )
-        for candidate in candidates
-        if isinstance(candidate, dict)
-    }
-    if (provider.lower(), model.lower()) not in accepted_routes:
+    if not model_families.accepts(candidates, provider, model):
+        approved = {
+            model_families.describe(c)
+            for c in candidates
+            if isinstance(c, dict) and not c.get("excluded")
+        }
         return {
             **base,
             "status": "mismatch",
@@ -250,7 +249,7 @@ def verify_manual_dispatch(
             "usage": usage,
             "reason": (
                 f"reported {provider}/{model} is outside approved candidates ("
-                + ", ".join(sorted(f"{p}/{m}" for p, m in accepted_routes)) + ")"
+                + ", ".join(sorted(approved)) + ")"
             ),
         }
 
@@ -420,7 +419,8 @@ def apply_ingest(
 
     from core.engine.response_parser import ResponseParser, status_ends_phase
     from core.engine.shared_state_manager import SharedStateManager, _decision_ident
-    from core.engine.handoff_engine import HandoffEngine
+    from core.engine.handoff_engine import HandoffEngine, _after_commit, _emit
+    from core.adapters.sqlite_shared_state import StateCommitError
     from core.engine.orchestration_loop import OrchestrationLoop, LoopConfig, _next_phase
     from core.engine.agent_ids import normalize_agent_id
 
@@ -561,231 +561,231 @@ def apply_ingest(
         and he._is_pending(sm, served)
     ):
         served = None
-    with sm.staged() as stage:
-        handoff = he.create(
-            sm=sm, from_agent="master_orchestrator", to_agent=acting, phase=phase,
-            task_description=_task_text(parsed, phase),
-            answers_handoff=served,
-            payload={
-                "summary": parsed.reasoning or f"{acting} completed {phase}",
-                "artifacts_produced": parsed.artifacts,
-                "decisions_made": parsed.decisions,
-                "open_questions": [],
-                "constraints_for_next": [],
-                "shared_state_fields_modified": [],
-                "dispatch_verification": dispatch_verification,
-                **verdict_fields,
-            },
-            token_usage={
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
-                "cached_input_tokens": int(
-                    receipt_usage.get("cached_input_tokens", 0) or 0
-                ),
-            },
-        )
-        hid = handoff.get("handoff_id", "")
-        he.accept(sm=sm, handoff_id=hid)
-        _lint_status(project_id, acting, phase, parsed.status, hid)
-        warnings.extend(_record_approvals(sm, parsed.raw_wire, acting, hid))
-        if served:
-            he.complete(sm=sm, handoff_id=served, completed_by=hid)
-        if dispatch_receipt:
-            from core.engine.handoff_engine import _emit
-
-            _emit(
-                sm, acting, "dispatch_receipt",
-                f"Manual dispatch receipt {dispatch_verification['status']}",
-                phase=phase, payload=dispatch_verification,
-            )
-        try:
-            from core.db import record_manual_tokens, record_route_telemetry
-
-            verification_status = str(dispatch_verification.get("status") or "")
-            measurement_source = {
-                "provider_reported": "provider_reported",
-                "client_attested": "client_attested",
-                "operator_attested": "operator_attested",
-            }.get(verification_status, "heuristic_estimate")
-            token_kwargs = dict(
-                tokens_prompt=prompt_tokens,
-                tokens_completion=completion_tokens,
-                note=f"response ingested for {acting} (manual-mode output)",
-                measurement_source=measurement_source,
-                cached_input_tokens=receipt_usage.get("cached_input_tokens"),
-                cache_creation_input_tokens=receipt_usage.get(
-                    "cache_creation_input_tokens"
-                ),
-                billable_input_tokens=receipt_usage.get("billable_input_tokens"),
-                provider=dispatch_verification.get("reported_provider"),
-                model=dispatch_verification.get("reported_model"),
-                provider_request_id=receipt_usage.get("provider_request_id"),
-                stable_prefix_sha256=dispatch_verification.get("stable_prefix_sha256"),
-                confirm_large_note=large_note or None,
-            )
-            route_metadata = None
-            if dispatch_verification.get("accepted") and receipt_usage:
-                route_metadata = {
-                    "project_id": project_id,
-                    "agent_id": acting,
-                    "route_action_id": dispatch_verification.get("route_action_id"),
-                    "dispatch_id": dispatch_verification.get("dispatch_id"),
-                    "provider_catalog": dispatch_verification.get("provider_catalog"),
-                    "provider": dispatch_verification.get("reported_provider"),
-                    "model": dispatch_verification.get("selected_model"),
-                    "provider_reported_model": dispatch_verification.get("reported_model"),
-                    "provider_request_id": receipt_usage.get("provider_request_id"),
-                    "profile": dispatch_verification.get("profile"),
-                    "phase": phase,
-                    "source": dispatch_verification.get("source"),
-                    "verification_source": dispatch_verification.get("evidence"),
-                    "stable_prefix_sha256": dispatch_verification.get(
-                        "stable_prefix_sha256"
+    # One staged commit holds the reply: on a migrated project the handoff, its
+    # decisions, artifacts and the phase are written together or not at all.
+    stage = None
+    try:
+        with sm.staged() as stage:
+            handoff = he.create(
+                sm=sm, from_agent="master_orchestrator", to_agent=acting, phase=phase,
+                task_description=_task_text(parsed, phase),
+                answers_handoff=served,
+                payload={
+                    "summary": parsed.reasoning or f"{acting} completed {phase}",
+                    "artifacts_produced": parsed.artifacts,
+                    "decisions_made": parsed.decisions,
+                    "open_questions": [],
+                    "constraints_for_next": [],
+                    "shared_state_fields_modified": [],
+                    "dispatch_verification": dispatch_verification,
+                    **verdict_fields,
+                },
+                token_usage={
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                    "cached_input_tokens": int(
+                        receipt_usage.get("cached_input_tokens", 0) or 0
                     ),
-                    "input_tokens": receipt_usage.get("input_tokens"),
-                    "output_tokens": receipt_usage.get("output_tokens"),
-                    "cached_input_tokens": receipt_usage.get("cached_input_tokens"),
-                    "cache_creation_input_tokens": receipt_usage.get(
+                },
+            )
+            hid = handoff.get("handoff_id", "")
+            he.accept(sm=sm, handoff_id=hid)
+            _lint_status(project_id, acting, phase, parsed.status, hid)
+            warnings.extend(_record_approvals(sm, parsed.raw_wire, acting, hid))
+            if served:
+                he.complete(sm=sm, handoff_id=served, completed_by=hid)
+            if dispatch_receipt:
+                _emit(
+                    sm, acting, "dispatch_receipt",
+                    f"Manual dispatch receipt {dispatch_verification['status']}",
+                    phase=phase, payload=dispatch_verification,
+                )
+            try:
+                from core.db import record_manual_tokens, record_route_telemetry
+
+                verification_status = str(dispatch_verification.get("status") or "")
+                measurement_source = {
+                    "provider_reported": "provider_reported",
+                    "client_attested": "client_attested",
+                    "operator_attested": "operator_attested",
+                }.get(verification_status, "heuristic_estimate")
+                token_kwargs = dict(
+                    tokens_prompt=prompt_tokens,
+                    tokens_completion=completion_tokens,
+                    note=f"response ingested for {acting} (manual-mode output)",
+                    measurement_source=measurement_source,
+                    cached_input_tokens=receipt_usage.get("cached_input_tokens"),
+                    cache_creation_input_tokens=receipt_usage.get(
                         "cache_creation_input_tokens"
                     ),
-                    "billable_input_tokens": receipt_usage.get("billable_input_tokens"),
-                    "success": True,
-                }
-            if stage is None:
-                record_manual_tokens(project_id, acting, **token_kwargs)
-                if route_metadata:
-                    record_route_telemetry(route_metadata)
-            else:
-                # Migrated project: the token record and the route row ride the
-                # handoff's transaction, so all three are in SQL together or not at all.
-                from core.db import _resolved_sqlite_path
-                from core.engine.route_telemetry import RouteTelemetryStore
-
-                store = (
-                    RouteTelemetryStore(_resolved_sqlite_path(None))
-                    if route_metadata else None
+                    billable_input_tokens=receipt_usage.get("billable_input_tokens"),
+                    provider=dispatch_verification.get("reported_provider"),
+                    model=dispatch_verification.get("reported_model"),
+                    provider_request_id=receipt_usage.get("provider_request_id"),
+                    stable_prefix_sha256=dispatch_verification.get("stable_prefix_sha256"),
+                    confirm_large_note=large_note or None,
                 )
+                route_metadata = None
+                if dispatch_verification.get("accepted") and receipt_usage:
+                    route_metadata = {
+                        "project_id": project_id,
+                        "agent_id": acting,
+                        "route_action_id": dispatch_verification.get("route_action_id"),
+                        "dispatch_id": dispatch_verification.get("dispatch_id"),
+                        "provider_catalog": dispatch_verification.get("provider_catalog"),
+                        "provider": dispatch_verification.get("reported_provider"),
+                        "model": dispatch_verification.get("selected_model"),
+                        "provider_reported_model": dispatch_verification.get("reported_model"),
+                        "provider_request_id": receipt_usage.get("provider_request_id"),
+                        "profile": dispatch_verification.get("profile"),
+                        "phase": phase,
+                        "source": dispatch_verification.get("source"),
+                        "verification_source": dispatch_verification.get("evidence"),
+                        "stable_prefix_sha256": dispatch_verification.get(
+                            "stable_prefix_sha256"
+                        ),
+                        "input_tokens": receipt_usage.get("input_tokens"),
+                        "output_tokens": receipt_usage.get("output_tokens"),
+                        "cached_input_tokens": receipt_usage.get("cached_input_tokens"),
+                        "cache_creation_input_tokens": receipt_usage.get(
+                            "cache_creation_input_tokens"
+                        ),
+                        "billable_input_tokens": receipt_usage.get("billable_input_tokens"),
+                        "success": True,
+                    }
+                if stage is None:
+                    record_manual_tokens(project_id, acting, **token_kwargs)
+                    if route_metadata:
+                        record_route_telemetry(route_metadata)
+                else:
+                    # Migrated project: the token record and the route row ride the
+                    # handoff's transaction, so all three are in SQL together or not at all.
+                    from core.db import _resolved_sqlite_path
+                    from core.engine.route_telemetry import RouteTelemetryStore
 
-                def write_ledger(conn) -> None:
-                    record_manual_tokens(project_id, acting, conn=conn, **token_kwargs)
-                    if store is not None:
-                        store.record_on(conn, route_metadata)
+                    store = (
+                        RouteTelemetryStore(_resolved_sqlite_path(None))
+                        if route_metadata else None
+                    )
 
-                stage.extras.append(write_ledger)
-        except Exception:
-            if stage is not None:
-                raise
+                    def write_ledger(conn) -> None:
+                        record_manual_tokens(project_id, acting, conn=conn, **token_kwargs)
+                        if store is not None:
+                            store.record_on(conn, route_metadata)
 
-        # One observability sample per ingest (prop-020-a2), written once the
-        # ingest has committed: after the staged commit on a migrated project, so a
-        # refused ingest leaves none. Unmigrated: after the last write above.
-        from core.engine.handoff_engine import _after_commit
-        from core.engine.observability import correlation_id_from_state, sample_call
+                    stage.extras.append(write_ledger)
+            except Exception:
+                if stage is not None:
+                    raise
 
-        _after_commit(sm, lambda: sample_call(
-            "ingest.manual", project_id=project_id, actor=acting, started=started,
-            correlation_id=correlation_id_from_state(state),
-            details={
-                "phase": phase, "handoff_id": hid,
-                "dispatch_id": dispatch_verification.get("dispatch_id"),
-                "dispatch_status": dispatch_verification.get("status"),
-                "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-            },
-        ))
+            # One observability sample per ingest (prop-020-a2), written once the
+            # ingest has committed: after the staged commit on a migrated project, so a
+            # refused ingest leaves none. Unmigrated: after the last write above.
+            from core.engine.observability import correlation_id_from_state, sample_call
 
-    result = IngestResult(
-        phase_before=phase, phase_after=phase, acting_agent=acting,
-        status=parsed.status, action=parsed.next_action, handoff_id=hid,
-        next_agent=parsed.next_agent, decisions=len(parsed.decisions),
-        artifacts=len(parsed.artifacts), prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        total_tokens=prompt_tokens + completion_tokens,
-        parse_errors=list(parsed.parse_errors),
-        knowledge_request=parsed.knowledge_request,
-        dispatch_verification=dispatch_verification,
-        completed_handoff_id=served,
-        warnings=warnings,
-    )
+            _after_commit(sm, lambda: sample_call(
+                "ingest.manual", project_id=project_id, actor=acting, started=started,
+                correlation_id=correlation_id_from_state(state),
+                details={
+                    "phase": phase, "handoff_id": hid,
+                    "dispatch_id": dispatch_verification.get("dispatch_id"),
+                    "dispatch_status": dispatch_verification.get("status"),
+                    "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                },
+            ))
 
-    # Persist wire-protocol decisions and artifact references in the canonical
-    # projection as well as the handoff payload.
-    for decision in parsed.decisions:
-        normalized = dict(decision)
-        if "decision_id" not in normalized and normalized.get("id"):
-            normalized["decision_id"] = normalized["id"]
-        if "value" not in normalized and "v" in normalized:
-            normalized["value"] = normalized["v"]
-        if "rationale" not in normalized and "rat" in normalized:
-            normalized["rationale"] = normalized["rat"]
-        if "alternatives_considered" not in normalized and "alt" in normalized:
-            normalized["alternatives_considered"] = normalized["alt"]
-        if "related_to" not in normalized and "rel" in normalized:
-            normalized["related_to"] = normalized["rel"]
-        appended = sm.append(
-            "master_orchestrator", "decisions", "decision_log", normalized
-        )
-        if not appended:
-            warnings.append(
-                f"decision {_decision_ident(normalized) or '(unidentified)'} was not "
-                f"recorded: {appended.reason}"
+            result = IngestResult(
+                phase_before=phase, phase_after=phase, acting_agent=acting,
+                status=parsed.status, action=parsed.next_action, handoff_id=hid,
+                next_agent=parsed.next_agent, decisions=len(parsed.decisions),
+                artifacts=len(parsed.artifacts), prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=prompt_tokens + completion_tokens,
+                parse_errors=list(parsed.parse_errors),
+                knowledge_request=parsed.knowledge_request,
+                dispatch_verification=dispatch_verification,
+                completed_handoff_id=served,
+                warnings=warnings,
             )
-    for artifact in parsed.artifacts:
-        sm.append(
-            "master_orchestrator", "artifacts", "documents", artifact
-        )
 
-    if parsed.skills_used:
-        try:
-            from core.engine.event_recorder import EventRecorder
-
-            recorder = EventRecorder()
-            for skill in parsed.skills_used:
-                skill_name = skill.get("name") or skill.get("skill")
-                if not skill_name:
-                    continue
-                recorder.record_simple(
-                    project_id=project_id,
-                    actor=acting,
-                    action_type="skill_completed",
-                    intent=f"Manual response reported skill use: {skill_name}",
-                    phase=phase,
-                    payload={
-                        "skill": str(skill_name),
-                        "source": "manual_wire",
-                    },
+            # Persist wire-protocol decisions and artifact references in the canonical
+            # projection as well as the handoff payload.
+            for decision in parsed.decisions:
+                normalized = dict(decision)
+                if "decision_id" not in normalized and normalized.get("id"):
+                    normalized["decision_id"] = normalized["id"]
+                if "value" not in normalized and "v" in normalized:
+                    normalized["value"] = normalized["v"]
+                if "rationale" not in normalized and "rat" in normalized:
+                    normalized["rationale"] = normalized["rat"]
+                if "alternatives_considered" not in normalized and "alt" in normalized:
+                    normalized["alternatives_considered"] = normalized["alt"]
+                if "related_to" not in normalized and "rel" in normalized:
+                    normalized["related_to"] = normalized["rel"]
+                appended = sm.append(
+                    "master_orchestrator", "decisions", "decision_log", normalized
                 )
-        except Exception:
-            pass
-
-    action = parsed.next_action
-    if action == "advance_phase":
-        new_phase = _next_phase(phase, mode)
-        snapshot_path = sm.snapshot(phase)
-        written = sm.write(
-            "master_orchestrator", "core_identity", "current_phase", new_phase,
-            transition={"actor": acting, "artifacts": parsed.artifacts,
-                        "snapshot": snapshot_path.name, "source": "manual_ingest"},
-        )
-        if not written:
-            raise RuntimeError(
-                f"phase transition {phase} -> {new_phase} was not committed, the phase is "
-                "unchanged (the reply's handoff and decisions are recorded): "
-                f"{written.guidance or written.reason}"
-            )
-        completed = sm.load().get("workflow", {}).get("completed_phases", []) or []
-        if phase not in completed:
-            sm.append("master_orchestrator", "workflow", "completed_phases", phase)
-        if new_phase == "closed":
-            written = sm.write("master_orchestrator", "core_identity", "status", "closed")
-            if not written:
-                raise RuntimeError(
-                    "the phase is closed but the status closed was not committed (the reply's "
-                    f"handoff and decisions are recorded): {written.guidance or written.reason}"
+                if not appended:
+                    warnings.append(
+                        f"decision {_decision_ident(normalized) or '(unidentified)'} was not "
+                        f"recorded: {appended.reason}"
+                    )
+            for artifact in parsed.artifacts:
+                sm.append(
+                    "master_orchestrator", "artifacts", "documents", artifact
                 )
-            result.closed = True
-        result.phase_after = new_phase
-    elif action == "delegate" and parsed.next_agent:
+
+            for skill in parsed.skills_used or []:
+                try:
+                    skill_name = skill.get("name") or skill.get("skill")
+                    if skill_name:
+                        _emit(
+                            sm, acting, "skill_completed",
+                            f"Manual response reported skill use: {skill_name}",
+                            phase=phase,
+                            payload={"skill": str(skill_name), "source": "manual_wire"},
+                        )
+                except Exception:
+                    pass
+
+            if parsed.next_action == "advance_phase":
+                new_phase = _next_phase(phase, mode)
+                snapshot_path = sm.snapshot(phase)
+                written = sm.write(
+                    "master_orchestrator", "core_identity", "current_phase", new_phase,
+                    transition={"actor": acting, "artifacts": parsed.artifacts,
+                                "snapshot": snapshot_path.name, "source": "manual_ingest"},
+                )
+                kept = ("nothing of the reply was written" if stage is not None
+                        else "the reply's handoff and decisions are recorded")
+                if not written:
+                    raise RuntimeError(
+                        f"phase transition {phase} -> {new_phase} was not committed, the phase is "
+                        f"unchanged ({kept}): {written.guidance or written.reason}"
+                    )
+                completed = sm.load().get("workflow", {}).get("completed_phases", []) or []
+                if phase not in completed:
+                    sm.append("master_orchestrator", "workflow", "completed_phases", phase)
+                if new_phase == "closed":
+                    written = sm.write("master_orchestrator", "core_identity", "status", "closed")
+                    if not written:
+                        raise RuntimeError(
+                            f"the status closed was not committed ({kept}): "
+                            f"{written.guidance or written.reason}"
+                        )
+                    result.closed = True
+                result.phase_after = new_phase
+    except StateCommitError as exc:
+        if stage is None or parsed.next_action != "advance_phase":
+            raise
+        raise RuntimeError(
+            f"phase transition {phase} -> {target_phase} was not committed, the phase is "
+            "unchanged (nothing of the reply was written and the dispatch is still "
+            f"open, so ingest it again): {exc}"
+        ) from exc
+
+    if parsed.next_action == "delegate" and parsed.next_agent:
         # master_orchestrator is the delegation authority (a worker cannot delegate itself).
         nxt = normalize_agent_id(parsed.next_agent) or parsed.next_agent
         try:

@@ -36,9 +36,9 @@ Blocked path patterns (any archive member matching these is a violation):
     *.payload.json
     .scribe_prompt.tmp.txt
     *AppDataLocalTemp*
-    *UsersricarAppDataLocalTemp*
     secrets/
     logs/
+    scripts/*privacy_private*
 """
 
 import sys
@@ -77,9 +77,9 @@ BLOCKED_PATTERNS = [
     "*.payload.json",
     ".scribe_prompt.tmp.txt",
     "*AppDataLocalTemp*",
-    "*UsersricarAppDataLocalTemp*",
     "secrets/*",
     "logs/*",
+    "scripts/*privacy_private*",  # the owner's patterns for privacy_scan.py, and renamed copies
 ]
 
 

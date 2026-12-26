@@ -130,30 +130,127 @@ def _stated(value: Any) -> list[str]:
     return [text] if text else []
 
 
+def _answers(name: str, value: Any) -> bool:
+    """Whether a value answers a gate field; "none" does so only for NONE_ANSWERS."""
+    items = _stated(value)
+    return bool(items) and (name in NONE_ANSWERS
+                            or any(item.rstrip(".").lower() != "none" for item in items))
+
+
+def is_blank(name: str, value: Any, mode: str) -> bool:
+    """Whether a reply may fill a recorded value: it says nothing, or a "none" the gate refuses."""
+    name = "scope_inclusions" if name == "scope" else name
+    if name in GATE_FIELDS["lite" if mode == "lite" else "standard"]:
+        return not _answers(name, value)
+    return not _stated(value)
+
+
 def _records(spec: dict, name: str, mode: str) -> bool:
     values = [spec.get(name)]
     if name.startswith("scope_") and isinstance(spec.get("scope"), dict):
         values.append(spec["scope"].get(name[len("scope_"):]))
         if mode == "lite" and name == "scope_inclusions":
             values.append(spec["scope"].get("files_to_change"))
-    for value in values:
-        items = _stated(value)
-        if items and (name in NONE_ANSWERS
-                      or any(item.rstrip(".").lower() != "none" for item in items)):
-            return True
-    return False
+    return any(_answers(name, value) for value in values)
+
+
+# Blocks of intake/clarified_spec.yaml that the gate reads beside its top level.
+_SPEC_BLOCKS = ("specification", "clarified_specification")
+# What MAS itself writes to that file, or to a recorded specification, beside the fields:
+# write_spec, then the loop's phase document (`summary` is also what its reply record keeps of
+# a text) and declared-artifact stub, then the two templates and agents/inquirer_agent.md.
+_MAS_KEYS = {
+    "project_id", "created_at", "created_by", "quality_score", "ready_for_handoff", "unresolved",
+    "phase", "acceptance_criteria", "original_brief", "summary", "generated_by", "note",
+    "unresolved_ambiguities", "assumptions_made", "qa_rounds_completed",
+    "specification_quality_score", "request_id", "brief_summary", "assumptions", "exit_artifact",
+    "bypass_risk_assessment",
+}
+
+
+def scope_keys(mode: str) -> set[str]:
+    """The keys of a `scope` block that the gate reads."""
+    return {"inclusions", "exclusions"} | ({"files_to_change"} if mode == "lite" else set())
+
+
+def unread_entries(mode: str, definition: dict, document: dict | None) -> dict[str, list[str]]:
+    """What the spec file, a recorded specification or a recorded scope states unread by the gate."""
+    fields = {*REQUIRED_FIELDS, *RECOMMENDED_FIELDS, *ARTIFACT_FIELDS, *_MAS_KEYS, "scope"}
+
+    def unread(block: dict, readable: set[str], prefix: str) -> list[str]:
+        return [f"{prefix}{key}" for key, value in block.items()
+                if key not in readable and _stated(value)]
+
+    def in_scope(block: dict, prefix: str) -> list[str]:
+        scope = block.get("scope")
+        if isinstance(scope, dict):
+            return unread(scope, scope_keys(mode), f"{prefix}scope.")
+        return [] if is_blank("scope", scope, mode) else [f"{prefix}scope"]
+
+    document = document or {}
+    blocks = {name for name in _SPEC_BLOCKS if isinstance(document.get(name), dict)}
+    in_file = unread(document, fields | blocks, "") + in_scope(document, "")
+    for name in sorted(blocks, reverse=True):
+        in_file += unread(document[name], fields, f"{name}.") + in_scope(document[name], f"{name}.")
+    in_state = in_scope(definition, "")
+    if isinstance(definition.get("clarified_specification"), dict):
+        recorded, prefix = definition["clarified_specification"], "clarified_specification."
+        in_state += unread(recorded, fields, prefix) + in_scope(recorded, prefix)
+    found = {"intake/clarified_spec.yaml": in_file, "project_definition": in_state}
+    return {place: names for place, names in found.items() if names}
+
+
+# Where a reply's wire block may carry the fields, itself included, however nested.
+_REPLY_BLOCKS = ("payload", "project_definition", "specification", "clarified_specification")
+
+
+def supplied_fields(reply: dict) -> dict:
+    """The specification fields a reply states; a blank value is not a statement."""
+    found: dict = {}
+    for key in _REPLY_BLOCKS:
+        if isinstance(reply.get(key), dict):
+            found.update(supplied_fields(reply[key]))
+    for name in REQUIRED_FIELDS + RECOMMENDED_FIELDS + ARTIFACT_FIELDS:
+        if _stated(reply.get(name)):
+            found[name] = reply[name]
+    if isinstance(reply.get("scope"), dict):
+        scope = {k: v for k, v in reply["scope"].items() if _stated(v)}
+        if scope:
+            found["scope"] = {**found.get("scope", {}), **scope}
+    return found
+
+
+def read_clarified_spec(project_dir: Path) -> dict | None:
+    """intake/clarified_spec.yaml, or None when it is absent or empty.
+
+    ValueError, naming the file and the cause, when it cannot be read as fields.
+    """
+    path = project_dir / "intake" / "clarified_spec.yaml"
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if document is not None and not isinstance(document, dict):
+            raise yaml.YAMLError("it holds no `field: value` line")
+        return document
+    except FileNotFoundError:
+        return None
+    except Exception as exc:  # an impossible date or tag raises more than YAMLError
+        mark = getattr(exc, "problem_mark", None)
+        text = str(exc) if isinstance(exc, (OSError, ValueError, yaml.YAMLError)) else repr(exc)
+        cause = f"line {mark.line + 1}: {exc.problem}" if mark else " ".join(text.split())
+        raise ValueError(f"{path} cannot be read: {cause}") from exc
 
 
 def missing_intake_fields(mode: str, shared_state: dict, project_dir: Path) -> list[str]:
     """Gate fields that neither shared state nor intake/clarified_spec.yaml records.
 
-    A file that cannot be read records nothing.
+    A file that cannot be read records nothing; one with an impossible value raises.
     """
     definition = shared_state.get("project_definition") or {}
     try:
-        text = (project_dir / "intake" / "clarified_spec.yaml").read_text(encoding="utf-8")
-        document = yaml.safe_load(text)
-    except (OSError, UnicodeError, yaml.YAMLError):
+        document = read_clarified_spec(project_dir)
+    except ValueError as exc:
+        if not isinstance(exc.__cause__, (OSError, UnicodeError, yaml.YAMLError)):
+            raise
         document = None
     specs = [definition, definition.get("clarified_specification"), document]
     if isinstance(document, dict):

@@ -21,7 +21,8 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from core.db import DB_PATH, _get_connection
+from core.utils.log_helpers import connect_readonly
+from core.utils.registry_seed import default_db_path
 
 # proj-YYYYMMDD-NNN-<slug>  → capture date, seq, slug
 _PROJ_RE = re.compile(r"^proj-(\d{8})-(\d{3})-(.+)$")
@@ -112,9 +113,12 @@ def _parse(project_id: str):
     return {"date": "", "seq": "", "slug": project_id}
 
 
-def rollup(db_path: Path = DB_PATH) -> list[dict]:
+def rollup(db_path: Path | None = None) -> list[dict]:
     """Per-project summary across the whole event store. Newest projects first."""
-    with _get_connection(db_path) as conn:
+    db_path = Path(db_path or default_db_path())
+    if not db_path.is_file():
+        return []
+    with connect_readonly(db_path) as conn:
         # Event counts + lifecycle markers per project from agent_events.
         ev_rows = conn.execute(
             """
@@ -194,7 +198,7 @@ def find_predecessor(new_project_id: str, projects_dir: Path | None = None) -> d
             "closed": closed, "family": fam}
 
 
-def lineage(db_path: Path = DB_PATH) -> list[dict]:
+def lineage(db_path: Path | None = None) -> list[dict]:
     """Group projects into families (related efforts). Largest families first."""
     rows = rollup(db_path)
     families: dict[str, list[dict]] = defaultdict(list)

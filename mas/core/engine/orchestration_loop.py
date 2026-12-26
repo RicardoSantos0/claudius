@@ -156,6 +156,8 @@ class OrchestrationLoop:
                                       "Project is already closed.")
 
                 pending_agents = self._determine_pending_agents(state)
+                for pending in pending_agents:
+                    self._missing_intake(pending, state)  # stops before a paid call
 
                 if not pending_agents:
                     # ── Master's turn ──────────────────────────────────────────
@@ -220,13 +222,15 @@ class OrchestrationLoop:
                         continue
 
                     self._skill_requests_in_a_row.pop(agent_id, None)
+                    missing = self._record_intake_reply(agent_id, parsed, agent_resp)
                     if parsed.next_action == "escalate":
-                        raise _EscalationRequired(
-                            parsed.reasoning or f"Agent '{agent_id}' requested escalation."
-                        )
+                        reason = parsed.reasoning or f"Agent '{agent_id}' requested escalation."
+                        raise _EscalationRequired(f"{reason} {missing}".rstrip())
 
                     self._accept_pending_handoff(state, agent_id, parsed)
                     self._record_subagent_output(agent_id, parsed)
+                    if missing:
+                        raise _EscalationRequired(missing)
 
                 else:
                     # ── Parallel sub-agents ────────────────────────────────────
@@ -235,6 +239,7 @@ class OrchestrationLoop:
                           f"{' | '.join(pending_agents)}  phase={last_phase}")
 
                     parallel_results = self._dispatch_agents_parallel(pending_agents, state)
+                    missing = ""
 
                     for p_id, p_resp, p_parsed in parallel_results:
                         tok = p_resp.tokens_used or 0
@@ -242,9 +247,9 @@ class OrchestrationLoop:
                         for err in p_parsed.parse_errors:
                             print(f"  [parse_warn:{p_id}] {err}")
                         if p_parsed.next_action == "escalate":
-                            raise _EscalationRequired(
-                                p_parsed.reasoning or f"Agent '{p_id}' requested escalation."
-                            )
+                            missing = self._record_intake_reply(p_id, p_parsed, p_resp) or missing
+                            reason = p_parsed.reasoning or f"Agent '{p_id}' requested escalation."
+                            raise _EscalationRequired(f"{reason} {missing}".rstrip())
                         if p_parsed.skill_request and self._answer_skill_request(
                                 p_id, p_parsed.skill_request, last_phase):
                             # The task stays open, so the next step dispatches this
@@ -252,11 +257,14 @@ class OrchestrationLoop:
                             self._record_skills_used(p_id, p_parsed.skills_used, last_phase)
                             continue
                         self._skill_requests_in_a_row.pop(p_id, None)
+                        missing = self._record_intake_reply(p_id, p_parsed, p_resp) or missing
                         self._accept_pending_handoff(state, p_id, p_parsed)
                         self._record_subagent_output(p_id, p_parsed)
 
                     if parallel_results:
                         last_agent = parallel_results[-1][0]
+                    if missing:
+                        raise _EscalationRequired(missing)
 
                 # Phase boundary check (all paths)
                 new_state = self._load_state()
@@ -339,6 +347,8 @@ class OrchestrationLoop:
                                           extra_context=extra_ctx)
         prompt_metadata = getattr(self._assembler, "last_prompt_metadata", {})
 
+        prompt += self._intake_reply_request(canonical_agent_id, state)
+
         route_override = self._pending_route_override(canonical_agent_id, state)
         router = ExecutionProfileRouter()
         selection = router.resolve(
@@ -354,6 +364,7 @@ class OrchestrationLoop:
             retry_count=self._agent_error_counts.get(canonical_agent_id, 0),
             provider_catalog=(self.config.provider_catalog
                               or route_override.get("catalog")),
+            live=True,
         )
         route_action_id = router.record_route_selection(
             self.config.project_id,
@@ -381,7 +392,11 @@ class OrchestrationLoop:
             }]
         start_index = max(0, int(selection.selected_candidate_index))
         result: dict = {}
-        for candidate_index in range(start_index, len(candidates)):
+        attempts = [
+            index for index in range(start_index, len(candidates))
+            if not candidates[index].get("excluded")
+        ]
+        for position, candidate_index in enumerate(attempts):
             candidate = candidates[candidate_index]
             active_route = {
                 **route_selection,
@@ -407,12 +422,12 @@ class OrchestrationLoop:
                 project_id=self.config.project_id,
                 max_tokens=max_tokens,
             )
-            has_next = candidate_index + 1 < len(candidates)
+            has_next = position + 1 < len(attempts)
             if not has_next or not router.should_fallback(candidate, result):
                 break
             from core.engine.event_recorder import EventRecorder
 
-            next_candidate = candidates[candidate_index + 1]
+            next_candidate = candidates[attempts[position + 1]]
             EventRecorder().record_simple(
                 project_id=self.config.project_id,
                 actor=canonical_agent_id,
@@ -1002,6 +1017,141 @@ class OrchestrationLoop:
             raise _EscalationRequired(
                 f"Phase transition {phase} -> {new_phase} refused: {reasons}")
 
+    def _missing_intake(self, agent_id: str, state: dict):
+        """(state manager, mode, missing gate fields, clarified_spec.yaml) for an inquirer
+        at intake, else None.
+
+        A file that cannot be read stops the run, and so does an entry that the gate
+        cannot read while fields are missing: either may hold a person's answer.
+        """
+        from core.engine.intake_checker import (
+            missing_intake_fields,
+            read_clarified_spec,
+            unread_entries,
+        )
+        from core.engine.shared_state_manager import SharedStateManager
+
+        if ((normalize_agent_id(agent_id) or agent_id) != "inquirer_agent"
+                or state.get("core_identity", {}).get("current_phase") != "intake"):
+            return None
+        sm = SharedStateManager(self.config.project_id)
+        if not sm.exists():
+            return None
+        try:
+            document = read_clarified_spec(sm.project_dir)
+        except ValueError as exc:
+            raise _EscalationRequired(
+                f"{exc}. Correct the file, then run `mas run {self.config.project_id}` again."
+            ) from exc
+        mode = state.get("workflow", {}).get("mode", "standard")
+        shared = sm.load()
+        missing = missing_intake_fields(mode, shared, sm.project_dir)
+        unread = missing and unread_entries(mode, shared.get("project_definition") or {}, document)
+        if unread:
+            named = "; ".join(f"{place}: {', '.join(names)}" for place, names in unread.items())
+            raise _EscalationRequired(
+                f"These entries hold something that the intake gate cannot read: {named}. "
+                "Move what each says to a field the gate reads, or remove the entry, then run "
+                f"`mas run {self.config.project_id}` again. Still missing: {', '.join(missing)}.")
+        return sm, mode, missing, document
+
+    def _intake_reply_request(self, agent_id: str, state: dict) -> str:
+        """Tell the inquirer where its reply carries the fields: an adapter writes no file."""
+        found = self._missing_intake(agent_id, state)
+        if not found or not found[2]:
+            return ""
+        return (
+            "\n\n## Intake Fields To Return\n"
+            'MAS records the fields your wire block states under "specification" (scope lists: '
+            '"scope": {"inclusions": [], "exclusions": []}). Still missing: '
+            f"{', '.join(found[2])}. State only what the brief or the user states; leave a "
+            "field out when neither does.\n"
+        )
+
+    def _record_intake_reply(self, agent_id: str, parsed: "ParsedResponse",
+                             response: "_AgentResponse") -> str:
+        """Record the intake fields an inquirer's reply states in project_definition.
+
+        A value already recorded stands: the reply only fills what is blank.
+        Returns the gate's refusal while fields are still missing, so that the run stops
+        for a person to record them; "" otherwise, and for a call that returned nothing.
+        """
+        from core.engine.intake_checker import is_blank, supplied_fields
+        from core.engine.lifecycle_guard import check_intake_complete
+
+        found = self._missing_intake(agent_id, self._load_state())
+        if not found or not response.raw_text.strip():
+            return ""
+        sm, mode, missing, document = found
+        definition = sm.load().get("project_definition", {})
+        supplied = self._drop_recorded_conflicts(
+            supplied_fields(parsed.raw_wire), definition, document, mode)
+        if supplied and missing:
+            current = definition.get("clarified_specification")
+            recorded = (dict(current) if isinstance(current, dict)
+                        else {"summary": current} if current else {})
+
+            def fill(old: dict, new: dict, prefix: str = "") -> dict:
+                return {**old, **{k: v for k, v in new.items()
+                                  if is_blank(prefix + k, old.get(k), mode)}}
+
+            if "scope" in supplied and isinstance(recorded.get("scope"), dict):
+                recorded["scope"] = fill(recorded["scope"], supplied.pop("scope"), "scope_")
+            writes = {"clarified_specification": fill(recorded, supplied)}
+            criteria = supplied.get("success_criteria")
+            if criteria:
+                writes["success_criteria"] = criteria if isinstance(criteria, list) else [criteria]
+            for name, value in writes.items():
+                written = sm.write("inquirer_agent", "project_definition", name, value)
+                if not written:
+                    print(f"  [intake_warn] {name} not recorded: {written.reason}")
+        gate = check_intake_complete(mode, sm.project_dir, sm.load())
+        if gate.passed:
+            return ""
+        [violation] = gate.violations
+        return (f"{violation['invariant']}: {violation['detail']}. Then run "
+                f"`mas run {self.config.project_id}` again.")
+
+    def _drop_recorded_conflicts(self, supplied: dict, definition: dict,
+                                 document: dict | None, mode: str) -> dict:
+        """The reply's fields, less those that differ from a value already recorded.
+
+        Looks wherever the intake gate counts a value, and names each field it keeps.
+        """
+        from core.engine.intake_checker import _stated, is_blank, scope_keys
+
+        specs = [definition, definition.get("clarified_specification"), document]
+        if document:
+            specs += [document.get("specification"), document.get("clarified_specification")]
+        specs = [spec for spec in specs if isinstance(spec, dict)]
+
+        def differs(name: str, value: Any) -> bool:
+            field = name.replace("scope.", "scope_")  # flat or nested, one field
+            for spec in specs:
+                found = [(field, spec.get(field))]
+                if field.startswith("scope_"):
+                    scope = spec.get("scope")
+                    found.append((field, scope.get(field[6:])) if isinstance(scope, dict)
+                                 else ("scope", scope))
+                if any(not is_blank(key, old, mode) and _stated(old) != _stated(value)
+                       for key, old in found):
+                    print(f"  [intake_warn] {name} kept as recorded; "
+                          "the reply states something different")
+                    return True
+            return False
+
+        kept = {name: value for name, value in supplied.items()
+                if name != "scope" and not differs(name, value)}
+        scope = {}
+        for key, value in supplied.get("scope", {}).items():
+            if key not in scope_keys(mode):  # recorded, it would stop the next run
+                print(f"  [intake_warn] scope.{key} not recorded; the intake gate does not read it")
+            elif not differs(f"scope.{key}", value):
+                scope[key] = value
+        if scope:
+            kept["scope"] = scope
+        return kept
+
     def _accept_pending_handoff(self, state: dict, agent_id: str,
                                 parsed: "ParsedResponse") -> None:
         """Accept the pending handoff the sub-agent was working on."""
@@ -1298,6 +1448,7 @@ class OrchestrationLoop:
             provider_catalog=(
                 trigger.get("provider_catalog") or self.config.provider_catalog
             ),
+            live=True,
         )
         route_action_id = router.record_route_selection(
             self.config.project_id, selection

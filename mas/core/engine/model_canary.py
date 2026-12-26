@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping
 
+from core.engine import model_families
+
 
 def _canary_target(catalog: Mapping[str, Any]) -> tuple[str, str]:
     profiles = catalog.get("profiles", {}) or {}
@@ -34,14 +36,6 @@ def run_provider_canary(
     provider = provider or catalog_provider
     model = model or catalog_model
     candidates = approved_candidates or [{"provider": provider, "model": model}]
-    approved_routes = {
-        (
-            str(candidate.get("provider") or "").lower(),
-            str(candidate.get("model") or "").lower(),
-        )
-        for candidate in candidates
-        if isinstance(candidate, Mapping)
-    }
     credential_env = str(catalog.get("credential_env") or "")
     credential = credential_lookup(credential_env) if credential_env else None
     if not credential:
@@ -68,11 +62,9 @@ def run_provider_canary(
         reported_provider = (
             str(response.get("reported_provider") or provider) or None
         )
-        reported_route = (
-            str(reported_provider or "").lower(),
-            str(reported_model or "").lower(),
-        )
-        if reported_model and reported_route in approved_routes:
+        if reported_model and model_families.accepts(
+            candidates, str(reported_provider), reported_model
+        ):
             status = "passed"
             reason = ""
         elif reported_model:

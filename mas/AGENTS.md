@@ -99,11 +99,13 @@ mas prompt proj-YYYYMMDD-NNN-my-project product_manager_agent --surface claude -
 mas status proj-YYYYMMDD-NNN-my-project
 ```
 
-Apply `routing.model` at agent invocation, then return
-`dispatch.dispatch_id`, actual provider, and actual model through
-`mas ingest`/`mas_ingest`. Planning roles keep `reasoning`; Claude selects
-Opus 5.5 first and Opus 5 only after declared exclusion/unavailability or
-refusal, and Fable only on explicit request. Manual receipts are attestations unless the provider reports identity.
+Apply `routing.model` when launching the agent and return
+`dispatch.dispatch_id`, actual provider, and the exact model version through
+`mas ingest`/`mas_ingest`; a family name such as `opus` is not a version and is
+refused. Planning and judgement roles keep the reasoning profile; Claude selects
+`opus`, its previous version only after declared unavailability/exclusion or
+refusal, and Fable only on explicit request. A manual receipt is an attestation
+unless the provider reports the model identity; route selection alone is not proof.
 
 ### Mode 2 — `mas run` CLI (selected provider credential + adapter)
 
@@ -315,6 +317,17 @@ projects need `problem_statement`, `scope_inclusions` (or `scope.files_to_change
 and the last five standard fields. `mas close --force --decision <id>` closes past the gate and
 records the missing fields.
 
+In `mas run`, while a gate field is missing, the fields an inquirer's wire block states under
+`specification` are recorded in `project_definition.clarified_specification`. While any is still
+missing, the run stops after that reply and names them; record them and run again. A value already
+recorded stands: the reply fills only blank fields, a `none` that the gate does not accept included,
+and the run prints an `[intake_warn]` line for each field where the reply differs. If
+`intake/clarified_spec.yaml` exists but cannot be read, the run stops before it calls the inquirer
+and names the file and the cause.
+While a field is missing, it stops there too for an entry that the gate cannot read, in that file, in
+a recorded `clarified_specification` or in a recorded `scope`, and names each one: `Constraints`,
+`scope.in`, `specification` as text. Blank entries and the ones MAS writes itself do not stop it.
+
 ### Handoff ledger (prop-002)
 
 `mas prompt` records the pending handoff the dispatch serves: the oldest pending
@@ -338,6 +351,11 @@ until a receipt consumes it, a handoff records it or a reissue supersedes it. A 
 itself and no receipt follows. `mas resume --show-prompt` refuses like `mas prompt` while a
 dispatch is open, and the dispatch guard does not accept a superseded id. `mas registry seed`
 and `list` use the configured database.
+
+On a migrated SQLite project, one ingest commits the reply's handoff, decisions, artifacts, events
+and phase change in a single transaction. If the commit fails, nothing is written and the dispatch
+stays open. Unmigrated projects and PostgreSQL still commit call by call. Engine reads use the
+configured database, never a fixed `mas/data` path.
 
 ### Checkpoint notes, snapshots, trust review and owners (release 3)
 
@@ -461,6 +479,8 @@ when it is a directory) in `PROJECT_SUMMARY.md` and in the `project_closed` even
 root, HEAD, whether the tree was clean, and the sha256 of the committed governance and
 release-manifest files. A path that is not a git repository is recorded as such and does not
 stop the close.
+A relative path is read from the repository root of the MAS tree, not from the working
+directory, and is recorded as absolute.
 
 A `reliability_engineer` reply carries `verdict` (`pass` or `fail`), `defects`, `rechecked` and
 `kit` in its wire block, and `mas ingest` warns when the verdict is missing. The evaluation

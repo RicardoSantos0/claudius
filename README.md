@@ -94,13 +94,15 @@ project memory is synchronized by `mas close`: it preserves or creates
 
 ## MVP limitations
 
-This is an early public release (`v0.5.0`). What stays stable within 0.x, and how a stable command or file format may change, is in [docs/stability.md](docs/stability.md). Known limitations, deferred to later releases:
+This is an early public release (`v0.5.1`). What stays stable within 0.x, and how a stable command or file format may change, is in [docs/stability.md](docs/stability.md). Known limitations, deferred to later releases:
 
 - **Single-node, file + SQLite state.** One machine writes a project at a time; another takes
   it over through `mas project handover` and `mas project import`. No multi-user deployment.
 - **PostgreSQL is untested live.** The adapter passes contract tests only.
 - **Memory by task recalls about half of what a person would brief.** On ten past handoffs it
-  carried 42 of 73 hand-briefed decisions; a brief should still name the rulings it depends on.
+  carried 42 of 73 hand-briefed decisions. On 21 later handoffs, simply taking the newest
+  decisions did slightly better (43 of 53 against 39), so the ranking is due for work; a brief
+  should still name the rulings it depends on.
 - **No distributed tracing, dead-letter queues, or circuit breakers.** Resilience is
   basic (checkpoints + resume).
 - **Partial protocol support.** No full A2A; MCP/agent-to-agent interop is roadmap.
@@ -109,8 +111,8 @@ This is an early public release (`v0.5.0`). What stays stable within 0.x, and ho
   currently pins ChromaDB below 1.x because GHSA-f4j7-r4q5-qw2c has no fixed
   ChromaDB 1.x release yet.
 - Autonomous `mas run` requires credentials for its selected catalog and is less
-  battle-tested than the manual workflow; it stops at intake until the intake fields are
-  recorded.
+  battle-tested than the manual workflow; at intake it records what the inquirer
+  states, and stops when a field is still missing or an intake entry cannot be read.
 
 ---
 
@@ -541,10 +543,12 @@ MAS routes a semantic profile before choosing a vendor model. Planning, review,
 and evaluation default to `reasoning`; bounded execution defaults to `economy`.
 High-risk, critical-agent, and retry paths escalate before any economy assignment.
 Planning and judgement roles retain `reasoning` in every phase. On Claude,
-the ordered reasoning route is Opus 5.5 first and Opus 5 only for declared
+the ordered reasoning route is `opus`, then its previous version only for declared
 unavailability/exclusion or refusal; Fable runs only when asked for explicitly,
-because it draws on usage credits. On OpenAI and Codex it is GPT-6 Astra
-first and GPT-6.1 Sol on the same terms.
+because it draws on usage credits. On OpenAI and Codex it is `astra` first, then
+`sol` on the same terms. A default route names a model family, never a version, so
+a new release needs no configuration change, and the receipt records the exact
+version that ran.
 
 `mas/system_config.yaml` ships interchangeable Anthropic, OpenAI, Gemini/LiteLLM
 and Ollama catalogs. Select one with `--catalog` or `MAS_MODEL_CATALOG`.
@@ -564,7 +568,7 @@ ordered candidate list and `dispatch_id`.
 | Surface | Route behavior |
 |---------|----------------|
 | Autonomous `mas run` | Engine-enforced provider/model route using the selected catalog |
-| Claude Code | Applies the Anthropic envelope model; reasoning is Opus 5.5 first with an Opus 5 fallback |
+| Claude Code | Applies the Anthropic envelope model; reasoning is `opus` first, then its previous version |
 | Codex | Launches `--profile mas-<tier> -m <model>` with the tier's reasoning effort |
 | Antigravity | Launches `agy --model <id>`; replaces the Gemini CLI |
 | OpenCode | Emits the selected `-m provider/model` launch arguments |

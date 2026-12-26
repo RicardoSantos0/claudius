@@ -551,15 +551,21 @@ class SharedStateManager:
             return WriteResult(False, "state_commit_failed", str(exc))
         self.logger.log_write(agent_id, field_path, self.project_id, True)
 
-        # 6. Checkpoint after phase transitions
+        # 6. Checkpoint after phase transitions (after the commit inside staged())
         if field_path == "core_identity.current_phase":
-            try:
-                from core.engine.checkpoint_writer import CheckpointWriter
-                CheckpointWriter(self.project_id).write()
-            except Exception as exc:
-                logger.warning("checkpoint of %s was not regenerated: %s", self.project_id, exc)
+            if self._stage is None:
+                self._write_checkpoint()
+            else:
+                self._stage.after.append(self._write_checkpoint)
 
         return WriteResult(True)
+
+    def _write_checkpoint(self) -> None:
+        try:
+            from core.engine.checkpoint_writer import CheckpointWriter
+            CheckpointWriter(self.project_id).write()
+        except Exception as exc:
+            logger.warning("checkpoint of %s was not regenerated: %s", self.project_id, exc)
 
     def write_as(self, synthesizing_agent: str, target_agent: str,
                  section: str, field: str, value: Any,
@@ -1097,16 +1103,36 @@ class SharedStateManager:
     # --- SNAPSHOT ---
 
     def snapshot(self, phase: str) -> Path:
-        """Save a copy of current state as a phase snapshot."""
-        self._flush_decisions_to_disk()
-        if self._version is not None and not self.state_path.exists():
-            self._render(self.load(), self._version)
+        """Save a copy of current state as a phase snapshot.
+
+        Inside ``staged()`` the copy is taken now and written once the commit
+        succeeds, so a refused commit leaves no file.
+        """
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
         snap_path = self.project_dir / f"shared_state_snapshot_{phase}_{ts}.yaml"
-        shutil.copy2(self.state_path, snap_path)
+        if self._stage is None:
+            self._flush_decisions_to_disk()
+            if self._version is not None and not self.state_path.exists():
+                self._render(self.load(), self._version)
+            shutil.copy2(self.state_path, snap_path)
+            self._finish_snapshot(phase, snap_path)
+            return snap_path
+        state = self.load()
+
+        def write() -> None:
+            try:
+                _atomic_dump_yaml(snap_path, state, default_flow_style=False,
+                                  allow_unicode=True, sort_keys=False)
+                self._finish_snapshot(phase, snap_path)
+            except OSError as exc:  # the reply is committed: report, do not fail it
+                logger.warning("snapshot %s was not written: %s", snap_path.name, exc)
+
+        self._stage.after.append(write)
+        return snap_path
+
+    def _finish_snapshot(self, phase: str, snap_path: Path) -> None:
         self.logger.log_phase_transition(self.project_id, "current", phase)
         self._cap_snapshots(snap_path)
-        return snap_path
 
     def _cap_snapshots(self, just_written: Path) -> None:
         """Keep the newest SNAPSHOT_KEEP_NEWEST snapshots and the first of each label.

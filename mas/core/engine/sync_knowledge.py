@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Dict, Iterable, Tuple
 
 from core.config import REPO_ROOT, load_config
+from core.utils import log_helpers
 from core.utils.log_helpers import _get_connection, DB_PATH
+from core.utils.registry_seed import default_db_path
 
 #: Codebase label for rows that belong to this repository's own source/docs.
 LOCAL_CODEBASE = REPO_ROOT.name
@@ -143,7 +145,9 @@ def _code_targets() -> Iterable[Tuple[str, Path]]:
 def sync_all_knowledge() -> Dict[str, int]:
     """Sync docs + code into the SQLite knowledge_index with codebase-aware rows."""
     load_config()  # touch config so misconfiguration surfaces early
-    conn = _get_connection(DB_PATH)
+    # A caller that moved this module's DB_PATH keeps its store.
+    moved = DB_PATH != log_helpers.DEFAULT_DB_PATH
+    conn = _get_connection(DB_PATH if moved else default_db_path())
     try:
         _ensure_knowledge_schema(conn)
         cursor = conn.cursor()

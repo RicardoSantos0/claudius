@@ -88,12 +88,13 @@ provider-neutral stable-prefix fingerprint for adapter-level caching. See
 `docs/architecture/prompt-token-contract.md`.
 
 Apply the envelope model when invoking every manual agent, then return its
-`dispatch_id`, actual provider, and actual model through `mas ingest`. Planning
-roles use Opus 5.5 first on Claude and Opus 5 only when Opus 5.5 is
-excluded/unavailable or refuses; Fable runs only when asked for explicitly,
-because it draws on usage credits. A client/operator receipt is an attestation;
-selection alone is not execution proof. See
-`docs/architecture/model-routing.md`.
+`dispatch_id`, actual provider, and actual model through `mas ingest`. Default
+Claude, Codex and Gemini routes name a model family, so any version of it is
+accepted, and the receipt records the exact version. Planning roles use `opus` on
+Claude, and its previous version only when the newest is excluded, unavailable or
+refuses; Fable runs only when asked for explicitly, because it draws on usage
+credits. A client/operator receipt is an attestation; selection alone is not
+execution proof. See `docs/architecture/model-routing.md`.
 
 ## Agent Network
 

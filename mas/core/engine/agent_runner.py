@@ -45,6 +45,8 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from core.engine import model_families
+
 # Load .env from repo root so ANTHROPIC_API_KEY is available in all entry points
 try:
     from dotenv import load_dotenv as _load_dotenv
@@ -414,6 +416,9 @@ register_adapter(
 register_adapter(_LiteLLMAdapter())
 
 
+_LISTED_MODELS: dict[str, tuple[str, ...]] = {}
+
+
 class AgentRunner:
     """
     Provider-agnostic wrapper for MAS agent calls.
@@ -450,6 +455,18 @@ class AgentRunner:
             f"Live execution is mandatory. Provider '{self.provider}' is unavailable "
             "(missing SDK, API key, or base_url)."
         )
+
+    def list_models(self) -> tuple[str, ...]:
+        """IDs the provider lists, read once per process; empty when unreadable."""
+        if self.provider not in _LISTED_MODELS:
+            if self._client is None:
+                return ()
+            try:
+                listed = tuple(str(model.id) for model in self._client.models.list())
+            except Exception:  # the router then launches the first known version
+                listed = ()
+            _LISTED_MODELS[self.provider] = listed
+        return _LISTED_MODELS[self.provider]
 
     # ------------------------------------------------------------------
     # Core call
@@ -536,19 +553,9 @@ class AgentRunner:
         reported_provider = str(result.get("provider") or self.provider)
         approved_candidates = self._route_selection.get("candidates", []) or []
         if reported_model and approved_candidates:
-            approved_routes = {
-                (
-                    str(candidate.get("provider") or "").lower(),
-                    str(candidate.get("model") or "").lower(),
-                )
-                for candidate in approved_candidates
-                if isinstance(candidate, dict)
-            }
-            reported_route = (
-                reported_provider.lower(),
-                str(reported_model).lower(),
-            )
-            if reported_route not in approved_routes:
+            if not model_families.accepts(
+                approved_candidates, reported_provider, str(reported_model)
+            ):
                 self._record_route_telemetry(
                     project_id=project_id,
                     agent_id=agent_id,

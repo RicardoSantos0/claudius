@@ -127,7 +127,7 @@ def _execution_mode_label() -> str:
     return (
         "manual (no API calls); autonomous "
         f"catalog={route.provider_catalog or 'legacy'} profile={route.profile} "
-        f"provider={route.provider} model={route.model} is {state}"
+        f"provider={route.provider} model={route.family or route.model} is {state}"
     )
 
 
@@ -290,9 +290,13 @@ def _emit_prompt(project_id: str, agent_id: str, assembled: str, selection=None)
             hints.append("launch=" + " ".join(selection.launch_args))
         if hints:
             header += "\n# Route hint: " + " | ".join(hints)
-        accepted = ",".join(
-            str(candidate["model"]) for candidate in selection.candidates
-        )
+        approved = [c for c in selection.candidates if not c.get("excluded")]
+        accepted = ",".join(str(candidate["model"]) for candidate in approved)
+        families = sorted({
+            f"{c['provider']}/{c['accepts']['family']}" for c in approved if c.get("accepts")
+        })
+        if families:
+            accepted += f" | accepted_families={','.join(families)} (report the exact version)"
         header += (
             f"\n# Dispatch: {selection.dispatch_id} | "
             f"receipt={'required' if selection.verification_required else 'optional'}"
@@ -341,7 +345,7 @@ class _MasGroup(click.Group):
 
 
 @click.group(cls=_MasGroup)
-@click.version_option("0.5.0", prog_name="mas")
+@click.version_option("0.5.1", prog_name="mas")
 def main():
     """Governed Multi-Agent Delivery System."""
 
@@ -820,7 +824,7 @@ def doctor(project_id: str | None):
             "ok",
             "execution_route",
             f"catalog={route.provider_catalog or 'legacy'} profile={route.profile} "
-            f"provider={route.provider} model={route.model}",
+            f"provider={route.provider} model={route.family or route.model}",
         )
         readiness = _provider_readiness(route)
         credential_label = " or ".join(readiness["credential_names"])
@@ -1915,6 +1919,10 @@ def _delivery_tree(path: str) -> dict:
     }
 
 
+def _from_repo_root(path: str) -> str:
+    return path if Path(path).is_absolute() else os.path.normpath(REPO_ROOT / path)
+
+
 _TREES_START = "<!-- delivery-trees recorded by mas close -->"
 _TREES_END = "<!-- /delivery-trees -->"
 # Whole lines and the heading, so a summary that only quotes a marker is left alone.
@@ -1927,18 +1935,20 @@ def _record_delivery_trees(summary_path: Path, state: dict, closed_at: str,
     """Write the commit each delivery tree was closed at into the summary (prop-015).
 
     The trees are `governed_paths`, plus `target_area` when it is a directory (it is
-    otherwise a family label). Closing a closed project again keeps the first record.
+    otherwise a family label). A relative path is read from the MAS tree's repository
+    root, never from the working directory, and recorded as absolute. Closing a closed
+    project again keeps the first record.
     """
     text = summary_path.read_bytes().decode("utf-8")
     found = list(_TREES_SECTION.finditer(text))
     if found and already_closed:
         return []
     definition = state.get("project_definition") or {}
-    paths = [str(p) for p in definition.get("governed_paths") or [] if p]
+    paths = [_from_repo_root(str(p)) for p in definition.get("governed_paths") or [] if p]
     area = str(definition.get("target_area") or "")
-    if area and area not in paths and Path(area).is_dir():
-        paths.append(area)
-    trees = [_delivery_tree(p) for p in paths]
+    if area and Path(_from_repo_root(area)).is_dir():
+        paths.append(_from_repo_root(area))
+    trees = [_delivery_tree(p) for p in dict.fromkeys(paths)]
     if not trees:
         return []
     lines = [_TREES_START, "## Delivery trees", "", f"Recorded at {closed_at}."]
@@ -3242,13 +3252,14 @@ def rebuild_fts():
     Example: mas db rebuild-fts
     """
     from core.runtime_config import get_database_backend
-    from core.utils.log_helpers import _get_connection, DB_PATH
+    from core.utils.log_helpers import _get_connection
+    from core.utils.registry_seed import default_db_path
 
     backend = get_database_backend()
     if backend["active_provider"] != "sqlite":
         click.echo("[warn] FTS rebuild is only relevant for the SQLite fallback store.")
         return
-    conn = _get_connection(DB_PATH)
+    conn = _get_connection(default_db_path())
     try:
         conn.execute("INSERT INTO agent_events_fts(agent_events_fts) VALUES ('rebuild')")
         conn.commit()
@@ -3266,7 +3277,7 @@ def migrate_postgres():
     """Copy local SQLite events/shared-state/graph tables into configured PostgreSQL."""
     from core.runtime_config import get_database_backend
     from core.db import migrate_sqlite_to_postgres
-    from core.utils.log_helpers import DB_PATH
+    from core.adapters.sqlite_shared_state import _normalize_db_path
 
     backend = get_database_backend()
     postgres_url = backend["url"] if backend["active_provider"] == "postgresql" else ""
@@ -3277,7 +3288,8 @@ def migrate_postgres():
         )
         sys.exit(1)
     try:
-        stats = migrate_sqlite_to_postgres(DB_PATH, postgres_url)
+        source = Path(_normalize_db_path(backend["fallback_url"]))
+        stats = migrate_sqlite_to_postgres(source, postgres_url)
     except Exception as exc:
         click.echo(f"[error] migrate-postgres failed: {exc}", err=True)
         sys.exit(1)
@@ -3307,7 +3319,8 @@ def migrate_graph():
         mas db migrate-graph
     """
     import yaml as _yaml
-    from core.utils.log_helpers import _get_connection, DB_PATH
+    from core.utils.log_helpers import _get_connection
+    from core.utils.registry_seed import default_db_path
 
     # Try mas/global_graph.yaml first, then mas/data/global_graph.yaml (legacy)
     graph_path = ROOT / "global_graph.yaml"
@@ -3324,7 +3337,8 @@ def migrate_graph():
     nodes = graph_data.get("nodes", [])
     edges = graph_data.get("edges", [])
 
-    conn = _get_connection(DB_PATH)
+    store = default_db_path()
+    conn = _get_connection(store)
     try:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS agent_graph (
@@ -3372,7 +3386,7 @@ def migrate_graph():
             edge_count += 1
 
         conn.commit()
-        click.echo(f"[ok] Graph migrated — {node_count} nodes, {edge_count} edges written to {DB_PATH}.")
+        click.echo(f"[ok] Graph migrated — {node_count} nodes, {edge_count} edges written to {store}.")
     except Exception as exc:
         click.echo(f"[error] migrate-graph failed: {exc}", err=True)
         sys.exit(1)
@@ -3410,7 +3424,7 @@ def model_catalogs():
         click.echo(
             f"{name:<12} {str(catalog.get('lifecycle_state', 'unknown')):<10} "
             f"{str(catalog.get('validated_at', '')):<11} {route.provider:<10} "
-            f"{route.model}"
+            f"{route.family or route.model}"
         )
 
 
@@ -3454,13 +3468,14 @@ def model_canary(catalog_name: str | None, all_catalogs: bool, live: bool):
                     "catalog": name,
                     "provider": selection.provider,
                     "model": selection.model,
+                    "family": selection.family,
                     "approved_candidates": selection.candidates,
                     "status": "preview",
                 }
             )
             continue
 
-        route_action_id = router.record_route_selection("mas-system", selection)
+        selection, route_action_id = router.record_canary_route(name)
         route_selection = selection.to_dict()
         route_selection["route_action_id"] = route_action_id
 
@@ -3516,7 +3531,7 @@ def model_canary(catalog_name: str | None, all_catalogs: bool, live: bool):
         for result in results:
             click.echo(
                 f"[preview] catalog={result['catalog']} "
-                f"provider={result['provider']} model={result['model']}; "
+                f"provider={result['provider']} model={result['family'] or result['model']}; "
                 "pass --live to execute the bounded canary"
             )
         return
@@ -3605,6 +3620,7 @@ def run(
             explicit_provider=provider_override,
             provider_catalog=provider_catalog,
             risk_level=state.get("project_definition", {}).get("risk_classification"),
+            live=True,
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
