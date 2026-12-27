@@ -94,7 +94,7 @@ project memory is synchronized by `mas close`: it preserves or creates
 
 ## MVP limitations
 
-This is an early public release (`v0.6.0`). What stays stable within 0.x, and how a stable command or file format may change, is in [docs/stability.md](docs/stability.md). Known limitations, deferred to later releases:
+This is an early public release (`v0.7.0`). What stays stable within 0.x, and how a stable command or file format may change, is in [docs/stability.md](docs/stability.md). Known limitations, deferred to later releases:
 
 - **Single-node, file + SQLite state.** One machine writes a project at a time; another takes
   it over through `mas project handover` and `mas project import`. No multi-user deployment.
@@ -572,7 +572,7 @@ ordered candidate list and `dispatch_id`.
 | Claude Code | Applies the Anthropic envelope model; reasoning is `opus` first, then its previous version |
 | Codex | Launches `-m <model> -c model_reasoning_effort=<effort>`; no profile file is needed |
 | Antigravity | Launches `agy --model <id>`; replaces the Gemini CLI |
-| OpenCode | Emits the selected `-m provider/model` launch arguments |
+| OpenCode | Launches `-m provider/model` from the local Ollama catalog unless another is named |
 | Copilot / generic UI | Advisory unless the host selects and reports the actual model |
 
 Manual selection is not execution proof. Reasoning state changes require a

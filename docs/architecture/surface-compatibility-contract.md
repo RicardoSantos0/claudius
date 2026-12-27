@@ -69,7 +69,7 @@ id, returns the skill's text and folder after authorization and an audit.
 | MCP clients | `mas-server` | Preferred tool-native transport |
 | Claude Code | MCP, installed agents and commands, per-skill links, or manual loop | Pass `enforcement.agent_tool_model` at invocation, or follow `enforcement.instruction` when it is null; planning is `opus` first with its previous version as the approved fallback (Fable only on explicit request); return a receipt |
 | Codex | `mas-governance` plugin over `mas-server`, skills through links | Apply OpenAI model/reasoning hints and report the actual model |
-| OpenCode | MCP or manual loop | Apply inherited catalog and `-m provider/model`, then return the route |
+| OpenCode | MCP or manual loop | Apply the local Ollama catalog, or the one named, with `-m provider/model`, then return the route |
 | Copilot / ChatGPT | MCP where available or manual loop | Advisory unless the host can select/report a model; never claim enforcement without evidence |
 | Local model host | MCP or manual loop | Supply an explicit provider/model pair or local catalog; the local surface fails closed instead of inheriting a cloud route |
 | Gemini | LiteLLM/API adapter or manual loop | No Gemini-specific phase logic |

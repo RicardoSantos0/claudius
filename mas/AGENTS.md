@@ -127,7 +127,7 @@ mas tokens proj-YYYYMMDD-NNN-my-project
 # Use `mas log-tokens` for exact provider/cache/billable counts or corrections.
 
 # 4. Maintenance
-mas db rebuild-fts
+mas db rebuild-fts                       # refuses, creating nothing, when there is no store
 mas db migrate-postgres
 mas model-catalogs --update              # refresh dates and versions; --update NAME --reviewed after a manual check
 ```
@@ -155,7 +155,7 @@ mas close <project-id> [--preflight-only] [--force --decision <id>]  # Refuses w
 mas handoff-complete <project-id> <handoff-id> (--by-handoff <id> | --decision <id>) --reason <text>  # Complete a pending handoff; never touches an accepted or completed one (MCP: mas_handoff_complete)
 mas dispatches <project-id> [--agent] [--since] [--json]  # Read-only: id, agent, phase, time, route, receipt, served and answering handoffs (MCP: mas_dispatches)
 mas decisions  <project-id> [--filter <text>]  # Print the decision log (MCP: mas_decisions with filter)
-mas events     <project-id> [--action-type <t>] [--limit <n>]  # Numeric id, action UUID and dispatch id (MCP: mas_events with event_id)
+mas events     <project-id> [--action-type <t>] [--limit <n>]  # Numeric id, action UUID, dispatch id, and the handoff recipient and id where the event carries them (MCP: mas_events with event_id)
 mas explain    <project-id> <numeric id or UUID>  # One event in full
 mas log-tokens <project-id> ... --dispatch-id <id or unique prefix>  # Exact provider counts, tagged with the dispatch
 # All governed reads go through mas/core/engine/readers.py on read-only connections.
@@ -180,6 +180,11 @@ mas prompt  <project-id> [agent-id]   # Assemble agent prompt (manual surface mo
 # A receipt is verified against the dispatch it names. Several pending handoffs for one agent need --handoff-id.
 # While a dispatch for that agent and handoff is open in the phase, mas prompt refuses and names it; --reissue
 # (MCP: mas_prompt_envelope reissue=true) supersedes it, and a later receipt naming it is refused.
+# mas prompt <project-id> [agent-id] --preview shows the prompt, route and warnings the real call would give now and
+# writes nothing: no dispatch, event, estimate or file. It works while a dispatch is open and says so. The envelope
+# has kind mas_manual_preview and no dispatch_id, so never launch or ingest from it. It excludes --reissue
+# (MCP: mas_prompt_envelope preview=true). One exception to "the prompt the real call would give": while rules and
+# lessons are not indexed, the recent events recalled for a consultant or the inquirer can differ.
 
 # Tests
 pytest mas/tests/                     # Full suite
@@ -358,6 +363,14 @@ and phase change in a single transaction. If the commit fails, nothing is writte
 stays open. Unmigrated projects and PostgreSQL still commit call by call. Engine reads use the
 configured database, never a fixed `mas/data` path.
 
+Each entry of a stored HR plan has an id, `plan_entry`. A master delegation names the entry it serves with
+`plan_entry` in its wire block or handoff payload. A second HR plan is merged with the stored one: an old entry
+leaves only when a handoff from the master that names it is accepted or completed, or when a master decision
+carries `withdraw:<plan_entry id>` in `related_to`. A pending, rejected or expired handoff removes nothing.
+In `mas run`, a delegation that names no entry gets suggested parameters only from the plan HR returned in that
+run; a named entry brings its own. No override is logged for a named entry that is open and planned for the
+agent it is given to; every other delegation is checked against that run's plan only.
+
 ### Checkpoint notes, snapshots, trust review and owners (release 3)
 
 `CHECKPOINT.md` keeps the text between `<!-- session-notes:start -->` and
@@ -471,7 +484,11 @@ verifying first avoided writing tests for failures that no longer existed.
 Prompt assembly chooses memory by the dispatch: the serving handoff, its unit and the rules in
 scope. Decisions come first, then close summaries and routed lessons of the project family,
 then earlier handoffs, within about 1,200 tokens; housekeeping events are never injected, and
-consultants and the inquirer get no task memory. Standing rules (`governance/standing_rules.yaml`,
+consultants and the inquirer get no task memory.
+Decisions the task names come first; the rest are taken in turn from the unit, the text match
+and the rules in scope. A dispatch with no task text, or with a text that the engine wrote and
+that names no work (a delegation record, an ingest record or a parallel dispatch), is searched
+by the project goal and takes the newest decisions in turn as well. Standing rules (`governance/standing_rules.yaml`,
 still the edited source) and the lessons routed at close (`memory_routing.yaml`) are indexed as
 events when a prompt is assembled and at close, so the MCP tool `mas_query` finds a rule by its
 decision id. Assembling a prompt can therefore write those index events.
@@ -575,6 +592,9 @@ Modules in `mas/core/engine/` (engine subpackage — use full path):
 | `checkpoint_writer.py` | — (library) | Human-readable project checkpoints |
 | `output_linter.py` | — (library) | Wire protocol compliance scoring: `check_wire_compliance(payload)` → `(float, list[str])`; `wire_compliance_rate(payloads)` → `float` |
 | `lifecycle_guard.py` | — (library) | Handoff count policy: `check_handoff_count(phase, count)` → ok/warn/flag; stale handoff expiry: `expire_stale_handoffs(pending, phase_closing)` → `(still_pending, expired)` |
+
+The audit log rotates at 5 MB. A rotation deletes rotated files older than 365 days. A log that cannot be
+written never fails a governed write; the next successful write records how many events the process lost.
 
 > **Note:** Always use the activated venv (`mas/core/engine/`) not `uv run python` (slower; fails with Windows App Store Python).
 

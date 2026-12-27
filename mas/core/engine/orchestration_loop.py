@@ -25,6 +25,7 @@ import dataclasses
 import subprocess
 import sys
 import logging
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -877,6 +878,8 @@ class OrchestrationLoop:
             self._require_transition_allowed(phase, new_phase, mode, state, sm, parsed.decisions)
 
         # 1. Record decisions
+        for problem in unknown_withdrawals(parsed.decisions, state):
+            print(f"  [deploy_warn] {problem}")
         for dec in parsed.decisions:
             decision_id = dec.get("decision_id") or dec.get("id")
             if isinstance(dec, dict) and decision_id:
@@ -954,11 +957,14 @@ class OrchestrationLoop:
             if parsed.parallel_agents:
                 # Multi-agent parallel dispatch — create one handoff per agent
                 task_base = parsed.reasoning or f"Execute {phase} tasks"
-                for pa_raw in parsed.parallel_agents:
+                served = self._served_entries(parsed, parsed.parallel_agents, state)
+                for pa_raw, entry in zip(parsed.parallel_agents, served):
                     pa_id = normalize_agent_id(pa_raw) or pa_raw
-                    self._check_deployment_plan_deviation(
-                        pa_id, parsed.reasoning or "", sm, now)
-                    payload = self._build_handoff_payload(parsed, target_agent=pa_raw)
+                    if not self._names_open_entry(entry, pa_id, state):
+                        self._check_deployment_plan_deviation(
+                            pa_id, parsed.reasoning or "", sm, now)
+                    payload = self._build_handoff_payload(parsed, target_agent=pa_raw,
+                                                          entry=entry)
                     he.create(sm,
                               from_agent="master_orchestrator",
                               to_agent=pa_id,
@@ -966,13 +972,15 @@ class OrchestrationLoop:
                               task_description=task_base,
                               payload=payload)
                     print(f"  [handoff] master_orchestrator → {pa_id} [parallel]")
-                    self._consume_deployment_plan_entry(pa_id)
+                    self._consume_deployment_plan_entry(pa_id, entry)
 
             elif next_agent_id:
                 # Single-agent dispatch
-                self._check_deployment_plan_deviation(
-                    next_agent_id, parsed.reasoning or "", sm, now)
-                payload = self._build_handoff_payload(parsed)
+                [entry] = self._served_entries(parsed, [next_agent_id], state)
+                if not self._names_open_entry(entry, next_agent_id, state):
+                    self._check_deployment_plan_deviation(
+                        next_agent_id, parsed.reasoning or "", sm, now)
+                payload = self._build_handoff_payload(parsed, entry=entry)
                 he.create(sm,
                           from_agent="master_orchestrator",
                           to_agent=next_agent_id,
@@ -980,7 +988,7 @@ class OrchestrationLoop:
                           task_description=parsed.reasoning or f"Execute {phase} tasks",
                           payload=payload)
                 print(f"  [handoff] master_orchestrator → {next_agent_id}")
-                self._consume_deployment_plan_entry(next_agent_id)
+                self._consume_deployment_plan_entry(next_agent_id, entry)
 
         return None
 
@@ -1235,7 +1243,8 @@ class OrchestrationLoop:
 
         # When HR returns a deployment plan, persist it and queue it for master's next step
         if agent_id == "hr_agent" and parsed.deployment_plan:
-            self._pending_deployment_plan = parsed.deployment_plan
+            from core.engine.prompt_assembler import PLAN_ENTRY, entry_content, plan_entries
+
             try:
                 written = store_deployment_plan(sm, parsed.deployment_plan)
                 problem = None if written else written.reason
@@ -1244,6 +1253,12 @@ class OrchestrationLoop:
             if problem:
                 print("  [deploy_warn] the deployment plan was not recorded, "
                       f"so the master will not see it: {problem}")
+            # The advice of this run is what HR returned now, as in 0.6.0, not the store.
+            # The ids let a delegation that names an entry take it out of the advice.
+            stored = (sm.load().get("capability") or {}).get("deployment_plan")
+            ids = {entry_content(e): e[PLAN_ENTRY] for e in plan_entries(stored)}
+            self._pending_deployment_plan = [
+                {**e, PLAN_ENTRY: ids.get(entry_content(e))} for e in parsed.deployment_plan]
             ready = [e for e in parsed.deployment_plan if e.get("status") == "ready"]
             gaps  = [e for e in parsed.deployment_plan if e.get("status") == "gap_certified"]
             print(f"  [deploy_plan] {len(ready)} ready, {len(gaps)} gap_certified")
@@ -1919,8 +1934,29 @@ class OrchestrationLoop:
             ctx["injected_grounded_context"] = compose_grounded_context(sections)
         return ctx or None
 
+    def _served_entries(self, parsed: "ParsedResponse", recipients: list, state: dict) -> list:
+        """The stored entry each delegation names (None for none).
+
+        It reads the store only. The advice in `_pending_deployment_plan` stays what HR
+        returned in this run.
+        """
+        entries, problems = resolve_plan_entries(parsed.plan_entries, recipients, state)
+        for problem in problems:
+            print(f"  [deploy_warn] {problem}")
+        return entries
+
+    def _names_open_entry(self, entry: dict | None, agent_id: str, state: dict) -> bool:
+        """True when the delegation follows the stored plan: it names an open entry that HR
+        planned for this agent, so it overrides nothing."""
+        from core.engine.prompt_assembler import PLAN_ENTRY, open_entries, plan_agent
+
+        return (entry is not None
+                and plan_agent(entry) == (normalize_agent_id(agent_id) or agent_id)
+                and any(e[PLAN_ENTRY] == entry[PLAN_ENTRY] for e in open_entries(state)))
+
     def _build_handoff_payload(self, parsed: "ParsedResponse",
-                              target_agent: str | None = None) -> dict:
+                              target_agent: str | None = None,
+                              entry: dict | None = None) -> dict:
         payload: dict = {
             "_v": "1.0",
             "s": "task:delegated",
@@ -1933,18 +1969,21 @@ class OrchestrationLoop:
         }
         # Enrich payload with HR's suggested parameters when a matching plan entry exists.
         # target_agent overrides parsed.next_agent (used in parallel dispatch).
-        agent_lookup = target_agent or parsed.next_agent
-        if self._pending_deployment_plan and agent_lookup:
-            from core.engine.prompt_assembler import plan_agent
+        from core.engine.prompt_assembler import PLAN_ENTRY, plan_agent
 
+        agent_lookup = target_agent or parsed.next_agent
+        if entry:
+            payload[PLAN_ENTRY] = entry[PLAN_ENTRY]
+        elif agent_lookup:
+            # The parameters of HR's advice only: the handoff names no entry.
             target = normalize_agent_id(agent_lookup) or agent_lookup
-            for entry in self._pending_deployment_plan:
-                if plan_agent(entry) == target and entry.get("status") == "ready":
-                    if entry.get("payload"):
-                        payload["hr_suggested_params"] = entry["payload"]
-                    if entry.get("note"):
-                        payload["hr_parameterization_note"] = entry["note"]
-                    break
+            entry = next((e for e in self._pending_deployment_plan
+                          if plan_agent(e) == target and e.get("status") == "ready"), None)
+        if entry:
+            if entry.get("payload"):
+                payload["hr_suggested_params"] = entry["payload"]
+            if entry.get("note"):
+                payload["hr_parameterization_note"] = entry["note"]
         return payload
 
     def _check_deployment_plan_deviation(
@@ -1974,14 +2013,21 @@ class OrchestrationLoop:
             except Exception as exc:
                 logger.debug("orchestration loop step failed (non-blocking): %s", exc)
 
-    def _consume_deployment_plan_entry(self, agent_id: str) -> None:
-        """Remove the consumed entry from the pending deployment plan.
-        When all ready entries are consumed, clear the plan."""
-        from core.engine.prompt_assembler import plan_agent
+    def _consume_deployment_plan_entry(self, agent_id: str, entry: dict | None = None) -> None:
+        """Drop from the advice the named entry, or else the ready entries of that agent.
+
+        Once no ready entry is left the advice is empty, so nothing more is checked.
+        """
+        from core.engine.prompt_assembler import PLAN_ENTRY, plan_agent
 
         target = normalize_agent_id(agent_id) or agent_id
-        left = [e for e in self._pending_deployment_plan
-                if not (plan_agent(e) == target and e.get("status") == "ready")]
+
+        def taken(e: dict) -> bool:
+            if entry:
+                return e.get(PLAN_ENTRY) == entry[PLAN_ENTRY]
+            return plan_agent(e) == target and e.get("status") == "ready"
+
+        left = [e for e in self._pending_deployment_plan if not taken(e)]
         self._pending_deployment_plan = (
             left if any(e.get("status") == "ready" for e in left) else [])
 
@@ -1991,13 +2037,59 @@ class OrchestrationLoop:
 
 
 def store_deployment_plan(sm, plan: list[dict]):
-    """Record HR's deployment plan, for `mas run` and `mas ingest` alike.
+    """Merge HR's deployment plan into the stored one, for `mas run` and `mas ingest` alike.
 
-    `planned_at` lets a later prompt list the handoffs sent since.
+    A stored entry leaves only when an accepted or completed handoff from the master names
+    it, or a decision of the master withdraws it (d-002, d-004, d-012). A repeated entry is
+    stored once. `planned_at` lets a later prompt list the handoffs sent since.
     """
+    from core.engine.prompt_assembler import PLAN_ENTRY, entry_content, open_entries
+
     now = datetime.now(timezone.utc).isoformat()
-    return sm.write("hr_agent", "capability", "deployment_plan",
-                    [{**entry, "planned_at": now} for entry in plan])
+    merged = open_entries(sm.load())
+    seen = {entry_content(e) for e in merged}
+    for entry in plan:
+        content = entry_content(entry)
+        if content not in seen:
+            seen.add(content)
+            own = {k: v for k, v in entry.items() if k not in (PLAN_ENTRY, "planned_at")}
+            merged.append({PLAN_ENTRY: f"pe-{uuid.uuid4().hex[:8]}", **own, "planned_at": now})
+    return sm.write("hr_agent", "capability", "deployment_plan", merged)
+
+
+def resolve_plan_entries(names: list[str], recipients: list[str],
+                         state: dict) -> tuple[list[dict | None], list[str]]:
+    """The stored entry that each delegation to `recipients` names, and what to report."""
+    from core.engine.prompt_assembler import PLAN_ENTRY, plan_agent, plan_entries
+
+    count = len(recipients)
+    if not names:
+        return [None] * count, []
+    if len(names) != count:
+        return [None] * count, [f"plan_entry gives {len(names)} ids for {count} delegations, "
+                                "so none is recorded and no plan entry is removed"]
+    plan = (state.get("capability") or {}).get("deployment_plan")
+    stored = {e[PLAN_ENTRY]: e for e in plan_entries(plan)}
+    problems = [f"plan_entry {name!r} names no stored entry, so no plan entry is removed for it"
+                for name in names if name and name not in stored]
+    for name, recipient in zip(names, recipients):
+        planned = plan_agent(stored[name]) if name in stored else None
+        given = normalize_agent_id(recipient) or recipient
+        if planned and planned != given:
+            problems.append(f"plan_entry {name} is planned for {planned} but the delegation "
+                            f"goes to {given}; the entry still counts as named")
+    return [stored.get(name) for name in names], problems
+
+
+def unknown_withdrawals(decisions: list, state: dict) -> list[str]:
+    """What to report for a `withdraw:` of the master that names no stored entry."""
+    from core.engine.prompt_assembler import PLAN_ENTRY, plan_entries, withdrawn_ids
+
+    plan = (state.get("capability") or {}).get("deployment_plan")
+    stored = {e[PLAN_ENTRY] for e in plan_entries(plan)}
+    return [f"withdraw:{entry_id} names no stored plan entry"
+            for decision in decisions if isinstance(decision, dict)
+            for entry_id in withdrawn_ids(decision) if entry_id not in stored]
 
 
 # ---------------------------------------------------------------------------

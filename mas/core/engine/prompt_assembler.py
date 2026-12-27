@@ -11,12 +11,15 @@ import os
 import re
 import logging
 import threading
+from contextlib import nullcontext
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from core.paths import mas_root, repo_root
+from core.utils.log_helpers import reading_only
 from core.utils.token_counter import TokenCounter
 from core.engine.context_compressor import compress, estimate_tokens
 from core.engine.agent_ids import normalize_agent_id
@@ -45,6 +48,20 @@ TASK_ABOVE = "(stated above under Your Task)"
 _PLAN_KEY = "injected_hr_deployment_plan"
 # How many handoffs per agent the plan section lists (d-010).
 PLAN_HANDOFFS_PER_AGENT = 5
+# On a stored plan entry, its id, which MAS mints; in a delegation (wire block or handoff
+# payload), the entry that the delegation serves (d-004).
+PLAN_ENTRY = "plan_entry"
+_PLAN_ID = re.compile(r"pe-[0-9a-f]{8}")
+# A handoff that was turned down or expired serves no entry.
+_SERVED = frozenset({"accepted", "accepted_with_questions", "completed"})
+_WITHDRAW = re.compile(r"withdraw:\s*`?([^\s`]+)`?", re.IGNORECASE)
+_NAMING = (
+    'To name the entry a delegation serves, put `"plan_entry": "<id>"` in your wire block '
+    "(with next_agents, a list of ids in the same order) or in the payload of a handoff you "
+    "create. One handoff serves one entry, with that entry's tasks batched in it. When HR "
+    "sends a new plan, an entry leaves this list only if a handoff of yours that names it is "
+    "accepted or completed, or a decision of yours carries `withdraw:<id>` in `related_to`."
+)
 
 # Events that only say the machinery ran. They are never injected as memory.
 HOUSEKEEPING_EVENTS = frozenset({
@@ -404,6 +421,121 @@ def plan_agent(entry: dict) -> str | None:
     return normalize_agent_id(name) if isinstance(name, str) else None
 
 
+def entry_content(entry: dict) -> str:
+    """What makes two plan entries the same: every field that MAS did not add, ignoring
+    empty fields, line endings, outer space and the spelling of the agent's name."""
+    def clean(value: Any) -> Any:
+        if isinstance(value, dict):
+            kept = {str(k): clean(v) for k, v in value.items()}
+            return {k: v for k, v in kept.items() if v not in (None, "", [], {})}
+        if isinstance(value, list):
+            return [clean(v) for v in value]
+        return _lines(value) if isinstance(value, str) else value
+
+    own = {k: v for k, v in entry.items() if k not in (PLAN_ENTRY, "hr_plan_entry", "planned_at")}
+    for key in ("agent", "recommended_agent"):
+        if isinstance(own.get(key), str):
+            own[key] = normalize_agent_id(own[key].strip())
+    return json.dumps(clean(own), sort_keys=True, default=str)
+
+
+def plan_entries(plan: Any) -> list[dict]:
+    """The stored plan as a list of entries, each with its id.
+
+    0.5.1 and 0.6.0 stored no ids, and some plans are a mapping. Such an entry gets an id
+    made from its content and planned_at, so it reads the same until a new plan stores it.
+    Nothing is left out: a value that is no mapping is kept under "value".
+    """
+    if isinstance(plan, dict) and isinstance(plan.get("entries"), list):
+        rest = {k: v for k, v in plan.items() if k != "entries"}
+        plan = [*plan["entries"], *([rest] if rest else [])]
+    elif not isinstance(plan, list):
+        plan = [plan] if plan else []
+    found: dict[str, dict] = {}
+    for item in plan:
+        entry = dict(item) if isinstance(item, dict) else {"value": item}
+        given = entry.get(PLAN_ENTRY)
+        if not (isinstance(given, str) and _PLAN_ID.fullmatch(given)):
+            if PLAN_ENTRY in entry:
+                entry["hr_plan_entry"] = entry.pop(PLAN_ENTRY)
+            seed = f"{entry_content(entry)}{entry.get('hr_plan_entry')}{entry.get('planned_at')}"
+            digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+            entry = {PLAN_ENTRY: f"pe-{digest[:8]}", **entry}
+        found.setdefault(entry[PLAN_ENTRY], entry)
+    return list(found.values())
+
+
+def _payload(handoff: dict) -> dict:
+    payload = handoff.get("payload")
+    return payload if isinstance(payload, dict) else {}
+
+
+def _agent_of(handoff: dict, key: str) -> str | None:
+    """The agent a stored handoff names under `key`; None when that is not text."""
+    name = handoff.get(key)
+    return normalize_agent_id(name) if isinstance(name, str) else None
+
+
+def _named_entry(handoff: dict) -> str:
+    named = _payload(handoff).get(PLAN_ENTRY)
+    return named.strip() if isinstance(named, str) else ""
+
+
+def withdrawals(state: dict) -> dict[str, dict]:
+    """The ids the master withdrew, each with the decision that did it.
+
+    Only a `related_to` item that reads exactly `withdraw:<id>` counts, in a decision that
+    names no other agent as its author.
+    """
+    found: dict[str, dict] = {}
+    for decision in (state.get("decisions") or {}).get("decision_log") or []:
+        if not isinstance(decision, dict):
+            continue
+        author = next((decision[k] for k in ("decided_by", "made_by", "agent_id")
+                       if k in decision and decision[k] != ""), "master_orchestrator")
+        if not isinstance(author, str) or normalize_agent_id(author) != "master_orchestrator":
+            continue
+        for entry_id in withdrawn_ids(decision):
+            found[entry_id] = decision
+    return found
+
+
+def withdrawn_ids(decision: dict) -> list[str]:
+    related = decision.get("related_to") or decision.get("rel")
+    if isinstance(related, str):
+        related = re.split(r"[,;]", related)
+    matches = (_WITHDRAW.fullmatch(item.strip())
+               for item in (related if isinstance(related, list) else [])
+               if isinstance(item, str))
+    return [m.group(1).lower() for m in matches if m]
+
+
+def _decision_name(decision: dict) -> str:
+    return str(decision.get("decision_id") or decision.get("id") or "a decision without an id")
+
+
+def open_entries(state: dict) -> list[dict]:
+    """The stored entries that are neither served nor withdrawn.
+
+    Served means that a handoff from the master names the entry and was accepted or
+    completed. A pending handoff serves nothing yet, because it may still be rejected.
+    """
+    entries = plan_entries((state.get("capability") or {}).get("deployment_plan"))
+    if not entries:
+        return []
+    from core.engine import readers
+    from core.engine.handoff_engine import HandoffEngine
+
+    history = (state.get("workflow") or {}).get("handoff_history") or []
+    named = {
+        _named_entry(h) for h in map(HandoffEngine.expand, history)
+        if _agent_of(h, "from_agent") == "master_orchestrator"
+        and readers._handoff_status(h) in _SERVED
+    }
+    gone = named | set(withdrawals(state))
+    return [e for e in entries if e[PLAN_ENTRY] not in gone]
+
+
 def _deployment_plan_section(state: dict) -> str:
     """HR's stored plan, whole, and the newest handoffs since then to each agent it names.
 
@@ -412,37 +544,52 @@ def _deployment_plan_section(state: dict) -> str:
     from core.engine import readers
     from core.engine.handoff_engine import HandoffEngine
 
-    plan = (state.get("capability") or {}).get("deployment_plan")
-    if not plan:
+    entries = plan_entries((state.get("capability") or {}).get("deployment_plan"))
+    if not entries:
         return ""
-    agents, since = set(), ""
-    if isinstance(plan, list):
-        entries = [e for e in plan if isinstance(e, dict)]
-        agents = {plan_agent(e) for e in entries} - {None}
-        since = max((str(e.get("planned_at") or "") for e in entries), default="")
-        plan = [{k: v for k, v in e.items() if k != "planned_at"} if isinstance(e, dict) else e
-                for e in plan]
-    # A record of an ingested reply is not a handoff the master sent.
+    agents = {plan_agent(e) for e in entries} - {None}
+    ids = {e[PLAN_ENTRY]: plan_agent(e) for e in entries}
+    # From the oldest entry on: a merged plan keeps entries of earlier plans.
+    stamps = [str(e.get("planned_at") or "") for e in entries]
+    since = min((s for s in stamps if s), default="")
+    withdrawn = withdrawals(state)
+    plan = [{k: v for k, v in e.items() if k != "planned_at"} for e in entries]
+    for entry in plan:
+        if decision := withdrawn.get(entry[PLAN_ENTRY]):
+            entry["withdrawn_by"] = _decision_name(decision)
+    # A record of an ingested reply is not a handoff that the master or HR sent.
     history = (state.get("workflow") or {}).get("handoff_history") or []
     sent = [
         h for h in map(HandoffEngine.expand, history)
-        if h.get("from_agent") == "master_orchestrator" and not h.get("answers_handoff")
-        and "dispatch_verification" not in (h.get("payload") or {})
+        if _agent_of(h, "from_agent") in ("master_orchestrator", "hr_agent")
+        and not h.get("answers_handoff")
+        and "dispatch_verification" not in _payload(h)
     ]
-    if not since:  # stored by 0.5.1: list from the last request to HR
-        since = max((str(h.get("timestamp") or "") for h in sent
-                     if normalize_agent_id(h.get("to_agent")) == "hr_agent"), default="")
+    if not all(stamps):  # 0.5.1 stored no time: list from a request to HR
+        requests = [str(h.get("timestamp") or "") for h in sent
+                    if _agent_of(h, "to_agent") == "hr_agent"
+                    and _agent_of(h, "from_agent") == "master_orchestrator"]
+        # With a dated entry too, the older plan came with the first request.
+        if requests:
+            since = min(requests) if any(stamps) else max(requests)
     per_agent: dict = {}
     for h in sent:
-        agent = normalize_agent_id(h.get("to_agent"))
-        if agent in agents and str(h.get("timestamp") or "") >= since:
+        agent = _agent_of(h, "to_agent")
+        if (agent in agents or _named_entry(h) in ids) and str(h.get("timestamp") or "") >= since:
             per_agent.setdefault(agent, []).append(h)
     listed = {id(h) for theirs in per_agent.values() for h in theirs[-PLAN_HANDOFFS_PER_AGENT:]}
-    lines = [
-        f"- {h.get('handoff_id')} to {h.get('to_agent')} ({readers._handoff_status(h)}): "
-        f"{_lines(h.get('task_description')).partition(chr(10))[0][:100]}"
-        for h in sent if id(h) in listed
-    ]
+    lines = []
+    for h in (h for h in sent if id(h) in listed):
+        line = (f"- {h.get('handoff_id')} to {h.get('to_agent')} ({readers._handoff_status(h)}): "
+                f"{_lines(h.get('task_description')).partition(chr(10))[0][:100]}")
+        if _agent_of(h, "from_agent") == "hr_agent":
+            line += " [sent by HR]"
+        if named := _named_entry(h):
+            note = "" if named in ids else ", not in this list"
+            if (planned := ids.get(named)) and planned != _agent_of(h, "to_agent"):
+                note = f", planned for {planned}"
+            line += f" [plan_entry {named}{note}]"
+        lines.append(line)
     # The limit covers every record, so the command reaches the oldest one.
     project = (state.get("core_identity") or {}).get("project_id")
     lines += [
@@ -451,6 +598,15 @@ def _deployment_plan_section(state: dict) -> str:
         for agent, theirs in per_agent.items() if len(theirs) > PLAN_HANDOFFS_PER_AGENT
     ]
     text = yaml.dump(plan, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    text += f"\n{_NAMING}"
+    # Once its entry is gone a withdrawal reads like a mistyped one, so only those made
+    # after the newest plan are reported.
+    newest = max(stamps, default="")
+    for entry_id, decision in withdrawn.items():
+        made = str(decision.get("timestamp") or decision.get("recorded_at") or "")
+        if entry_id not in ids and made > newest:
+            text += (f"\n{_decision_name(decision)} carries `withdraw:{entry_id}`, "
+                     "which names no entry in this list.")
     if lines:
         text += ("\nHandoffs sent since the plan, to help judge which entries are done. "
                  "An entry without its own handoff, listed or not, is still open.\n" + "\n".join(lines))
@@ -818,6 +974,43 @@ def _project_dir(project_id: str) -> Path:
     return resolve_project_dir(project_id, projects_root=ROOT / "projects")
 
 
+def _unindexed_rows(project_id: str) -> list[dict]:
+    """The events standing_rules.index_project would append now, newest first.
+
+    A read-only assembly reads them as if they were in the store. Never raises.
+    """
+    if not project_id:
+        return []
+    try:
+        from core.db import query_events
+        from core.engine import standing_rules as rules_store
+
+        project_dir = _project_dir(project_id)
+        sets: dict[str, list] = {}
+        for rule in rules_store.load_register(project_dir / rules_store.REGISTER_RELATIVE):
+            sets.setdefault(rule.id.split("/")[0], []).append(rule)
+        records = [(rules_store.RULES_EVENT, key, {"rules": [asdict(r) for r in rules]})
+                   for key, rules in sets.items()]
+        records += [(rules_store.LESSON_EVENT, rules_store._digest(entry), {"entry": entry})
+                    for entry in rules_store._routed_lessons(project_dir)]
+        recorded: dict[tuple[str, str], str] = {}
+        for action in (rules_store.RULES_EVENT, rules_store.LESSON_EVENT):
+            for row in query_events(project_id, action_type=action, limit=100000):
+                payload = row["payload"]
+                payload = payload if isinstance(payload, dict) else json.loads(payload)
+                inputs = payload["params"]["inputs"]
+                recorded.setdefault((action, inputs["key"]), inputs["digest"])
+        return [
+            {"project_id": project_id, "action_type": action,
+             "payload": {"params": {"inputs": {"key": key, **body}}}}
+            for action, key, body in records
+            if recorded.get((action, key)) != rules_store._digest(body)
+        ][::-1]
+    except Exception as exc:
+        logger.warning("standing-rule preview failed: %s", exc)
+        return []
+
+
 def _with_unauthorized_note(block: str, skipped: list) -> str:
     """Append the skills this agent may not use, as advice for the master."""
     lines = [f"- `{r.skill}`: {r.reason}" for r in skipped]
@@ -907,10 +1100,18 @@ class PromptAssembler:
     """
     Assembles agent system prompts by injecting scoped state context
     into .md templates.
+
+    With ``read_only`` an assembly writes nothing: no registry projection, no indexing of
+    rules and lessons, the store is opened read-only, and no store or vector directory is
+    created. The text is the one a normal assembly gives, with one exception: while rules
+    and lessons are not indexed, the recent events recalled for a consultant or the
+    inquirer can differ from those of the next real prompt.
     """
 
-    def __init__(self, agents_dir: Path = AGENTS_DIR, skill_bridge: Any = None):
+    def __init__(self, agents_dir: Path = AGENTS_DIR, skill_bridge: Any = None,
+                 read_only: bool = False):
         self.agents_dir = agents_dir
+        self.read_only = read_only
         # Tests inject a SkillBridge over a temporary skills tree. Otherwise each assembly
         # builds a fresh bridge, so a skill added between assemblies is seen.
         self._skill_bridge = skill_bridge
@@ -1419,7 +1620,8 @@ class PromptAssembler:
         self._assembly.active = True
         self._assembly.bridge = None
         try:
-            return self._assemble(agent_id, state, extra_context)
+            with reading_only() if self.read_only else nullcontext():
+                return self._assemble(agent_id, state, extra_context)
         finally:
             self._assembly.active = False
             self._assembly.bridge = None
@@ -1427,7 +1629,8 @@ class PromptAssembler:
     def _assemble(self, agent_id: str, state: dict,
                   extra_context: dict | None = None) -> str:
         canonical_agent_id = normalize_agent_id(agent_id) or agent_id
-        self._ensure_registry_projected()
+        if not self.read_only:
+            self._ensure_registry_projected()
         template = self.load_template(canonical_agent_id)
         stable_prefix = template.rstrip()
         rules_block = self._standing_rules_block(state, canonical_agent_id)
@@ -1589,12 +1792,15 @@ class PromptAssembler:
         # from the same phase across projects, not just the most recent ones.
         project_id = state.get("core_identity", {}).get("project_id", "")
         memory_query = self._memory_query(state)
-        self._index_rules(project_id)
+        pending = _unindexed_rows(project_id) if self.read_only else []
+        if not self.read_only:
+            self._index_rules(project_id)
         sqlite_ctx = (
-            self._memory_context(state, canonical_agent_id, extra_context or {})
+            self._memory_context(state, canonical_agent_id, extra_context or {}, pending)
             or self._sqlite_context(
                 project_id, query=memory_query,
-                **({"served_texts": served_texts} if served_texts else {}))
+                **({"served_texts": served_texts} if served_texts else {}),
+                **({"unindexed": len(pending)} if pending else {}))
         )
         if sqlite_ctx:
             context["injected_recent_events"] = sqlite_ctx
@@ -1700,7 +1906,8 @@ class PromptAssembler:
             logger.warning("standing-rule indexing failed: %s", exc)
 
     @staticmethod
-    def _memory_context(state: dict, agent_id: str, extra_context: dict) -> str:
+    def _memory_context(state: dict, agent_id: str, extra_context: dict,
+                        pending: list | tuple = ()) -> str:
         """Memory chosen for this dispatch: decisions, close summaries, handoffs.
 
         Consultants and the inquirer get none: they read only what the master gives them.
@@ -1736,7 +1943,8 @@ class PromptAssembler:
                 register = _project_dir(project_id) / standing_rules.REGISTER_RELATIVE
                 rule_ids = [r.id for r in standing_rules.rules_for_agent(
                     standing_rules.load_register(register), agent_id)]
-            return readers._task_memory(state, agent_id, serving, unit_terms, rule_ids, shown)
+            return readers._task_memory(
+                state, agent_id, serving, unit_terms, rule_ids, shown, pending)
         except Exception as exc:
             logger.warning("task memory failed; falling back to recent events: %s", exc)
             return ""
@@ -1805,6 +2013,7 @@ class PromptAssembler:
         *,
         phase: str | None = None,
         served_texts: set[str] | None = None,
+        unindexed: int = 0,
     ) -> str:
         """
         Query relevant agent events from SQLite for prompt injection.
@@ -1817,6 +2026,7 @@ class PromptAssembler:
 
         Returns a compact formatted string, or "" if no events or DB unavailable.
         Never raises — all errors are swallowed to protect prompt assembly.
+        `unindexed` counts the rule and lesson events a read-only assembly has not written.
         """
         # ``phase`` is the legacy public keyword. Keep it as a compatibility
         # alias while new callers pass the richer bounded query.
@@ -1831,7 +2041,9 @@ class PromptAssembler:
                 if query
                 else []
             )
-            recent = query_project_history(project_id, limit=5)
+            # Events a normal assembly would index first are never shown, but they do
+            # take places among the recent five.
+            recent = query_project_history(project_id, limit=max(0, 5 - unindexed))
 
             def unserved(rows: list[dict]) -> list[dict]:
                 # A handoff_created event's intent is its task text.
@@ -1864,8 +2076,12 @@ class PromptAssembler:
         project_id = state.get("core_identity", {}).get("project_id", "")
         phase = state.get("core_identity", {}).get("current_phase", "")
         try:
-            from core.runtime_config import query_vector_context
-            vector_ctx = query_vector_context(project_id, agent_id, phase=phase)
+            from core.runtime_config import get_vector_backend, query_vector_context
+            # A read-only assembly does not open a local vector store that does not exist,
+            # because opening it creates it.
+            backend = get_vector_backend() if self.read_only else None
+            unopened = backend and not (backend["host"] or backend["persist_directory"].is_dir())
+            vector_ctx = "" if unopened else query_vector_context(project_id, agent_id, phase=phase)
             if vector_ctx:
                 return vector_ctx
         except Exception as exc:

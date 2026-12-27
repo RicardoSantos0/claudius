@@ -9,6 +9,8 @@ DB_PATH calculation to remain correct when the module lives under
 import json
 import sqlite3
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -79,8 +81,23 @@ class _ClosingConnection(sqlite3.Connection):
             self.close()
 
 
+_READING = ContextVar("mas_reading_only", default=False)
+
+
+@contextmanager
+def reading_only():
+    """Inside, every connection opens its file read-only: nothing is created or converted."""
+    token = _READING.set(True)
+    try:
+        yield
+    finally:
+        _READING.reset(token)
+
+
 def _get_connection(db_path: Path | None = None) -> sqlite3.Connection:
     db_path = Path(db_path or DB_PATH)
+    if _READING.get():
+        return connect_readonly(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), factory=_ClosingConnection)
     conn.execute("PRAGMA journal_mode=WAL")

@@ -142,8 +142,8 @@ require a matching receipt. Client/operator receipts are attestations;
 autonomous provider-reported model identities are checked directly.
 
 A catalog older than its limit warns and still routes; the warning names the
-update command. OpenCode can use hosted open models with
-`--catalog opencode_zen`, and never does so by itself. `mas doctor` compares every
+update command. OpenCode uses local open models from the Ollama catalog, and hosted
+ones only with `--catalog opencode_zen`. `mas doctor` compares every
 surface with the models its client lists. See
 [architecture/model-routing.md](architecture/model-routing.md#manual-client-surfaces).
 

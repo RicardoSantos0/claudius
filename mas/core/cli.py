@@ -228,6 +228,53 @@ def _open_dispatch_ids(
     return open_dispatches(project_id, agent, phase, served_handoff_id)
 
 
+def preview_state(project_id: str) -> dict:
+    """The state a prompt is built from, read without touching the store or a project file."""
+    from core.engine import readers
+    from core.runtime_config import get_database_backend
+
+    if get_database_backend()["active_provider"] == "postgresql":
+        from core.db import get_shared_state
+
+        # SharedStateManager.load reads this row and also writes it back to the file.
+        state = get_shared_state(project_id)
+        if state:
+            return state
+    return readers.state(project_id)
+
+
+def preview_envelope(envelope: dict, open_dispatch: bool) -> dict:
+    """Turn a manual envelope into one that cannot be taken for a dispatch."""
+    envelope["kind"] = "mas_manual_preview"
+    envelope["preview"] = True
+    del envelope["routing"]["dispatch_id"]
+    del envelope["dispatch"]["dispatch_id"]
+    envelope["dispatch"].update(
+        status="preview", receipt_status="none", open_dispatch=open_dispatch)
+    envelope["enforcement"]["instruction"] = (
+        "Preview only, not a dispatch: nothing was recorded, so run nothing and ingest "
+        "nothing from it. The real call would say: " + envelope["enforcement"]["instruction"])
+    return envelope
+
+
+def handoff_of(event: dict) -> tuple[str | None, str | None]:
+    """The handoff id and recipient an event record carries; None for each it does not."""
+    payload = event.get("payload")
+    payload = payload if isinstance(payload, dict) else {}
+    inputs = (payload.get("params") or {}).get("inputs") or payload
+    inputs = inputs if isinstance(inputs, dict) else {}
+    of_a_handoff = str(event.get("action_type") or "").startswith("handoff_")
+    selection = inputs.get("route_selection")
+    handoff = inputs.get("handoff_id") or inputs.get("hid") or (
+        selection.get("served_handoff_id") if isinstance(selection, dict) else None)
+    if not handoff and of_a_handoff:  # an older event names its handoff in the intent only
+        named = re.match(r"(ho-\S+) (?:status=|completed by |reason=)", str(event.get("intent")))
+        handoff = named.group(1) if named else None
+    # `to` outside a handoff event is something else, such as the phase a transition enters.
+    recipient = inputs.get("to_agent") or (inputs.get("to") if of_a_handoff else None)
+    return (str(handoff) if handoff else None, str(recipient) if recipient else None)
+
+
 def _stale_block_lines(state: dict) -> list[str]:
     from core.engine.lifecycle_guard import (
         format_stale_delegation_block,
@@ -244,18 +291,21 @@ def _assemble_prompt(
     include_metadata: bool = False,
     extra_context: dict | None = None,
     dispatch_id: str | None = None,
+    preview: bool = False,
 ) -> str | tuple[str, dict]:
     agents_dir = ROOT.parent / "agents"
     from core.engine.prompt_assembler import PromptAssembler
     from core.engine.agent_ids import normalize_agent_id
     canonical_agent_id = normalize_agent_id(agent_id) or agent_id
-    assembler = PromptAssembler(agents_dir=agents_dir)
+    assembler = PromptAssembler(agents_dir=agents_dir, read_only=preview)
     try:
         prompt = (assembler.assemble(canonical_agent_id, state, extra_context)
                   if extra_context else assembler.assemble(canonical_agent_id, state))
     except FileNotFoundError:
         click.echo(f"[error] Agent template not found for '{canonical_agent_id}' in {agents_dir}", err=True)
         sys.exit(1)
+    if preview:
+        return prompt, getattr(assembler, "last_prompt_metadata", {}) or {}
     # Assembly is a preview, not proof of a provider call. Record its local estimate
     # separately so capacity telemetry never masquerades as observed/billable usage.
     try:
@@ -275,8 +325,14 @@ def _assemble_prompt(
     return (prompt, metadata) if include_metadata else prompt
 
 
-def _emit_prompt(project_id: str, agent_id: str, assembled: str, selection=None) -> None:
+def _emit_prompt(project_id: str, agent_id: str, assembled: str, selection=None,
+                 preview_open: bool | None = None) -> None:
+    """Print the prompt under its header; `preview_open` not None marks a preview."""
+    preview = preview_open is not None
     header = f"# Agent: {agent_id}  |  Project: {project_id}\n# Prompt length: {len(assembled)} chars"
+    if preview:
+        header = ("# PREVIEW: not a dispatch. Nothing was recorded; do not run this prompt or "
+                  "ingest a reply to it.\n" + header)
     if selection is not None:
         for warning in selection.warnings:
             header += f"\n# Warning: {warning}"
@@ -299,8 +355,11 @@ def _emit_prompt(project_id: str, agent_id: str, assembled: str, selection=None)
         })
         if families:
             accepted += f" | accepted_families={','.join(families)} (report the exact version)"
+        if preview_open:
+            header += ("\n# Note: a dispatch for this agent and handoff is open in this phase "
+                       f"(see `mas dispatches {project_id}`)")
         header += (
-            f"\n# Dispatch: {selection.dispatch_id} | "
+            f"\n# Dispatch: {'none (preview)' if preview else selection.dispatch_id} | "
             f"receipt={'required' if selection.verification_required else 'optional'}"
             f" | accepted_models={accepted}"
         )
@@ -347,7 +406,7 @@ class _MasGroup(click.Group):
 
 
 @click.group(cls=_MasGroup)
-@click.version_option("0.6.0", prog_name="mas")
+@click.version_option("0.7.0", prog_name="mas")
 def main():
     """Governed Multi-Agent Delivery System."""
 
@@ -2452,7 +2511,8 @@ def events(project_id: str, limit: int, action_type: str | None):
     """Show recent agent events for a project.
 
     Prints the numeric id, the action UUID and, where the event carries one, the
-    dispatch id; `mas explain` accepts either id.
+    dispatch id; `mas explain` accepts either id. The last two columns are the
+    recipient and id of the handoff, where the event carries them.
 
     Example: mas events proj-YYYYMMDD-NNN
              mas events proj-YYYYMMDD-NNN --action-type handoff_created --limit 5
@@ -2468,16 +2528,18 @@ def events(project_id: str, limit: int, action_type: str | None):
 
     click.echo(f"\nEvents — {project_id}  ({len(rows)} shown)")
     click.echo(f"{'Id':<7} {'Action UUID':<36} {'Dispatch':<9} {'Timestamp':<20} "
-               f"{'Actor':<25} {'Action Type':<30} Intent")
-    click.echo("-" * 150)
+               f"{'Actor':<25} {'Action Type':<30} {'Intent':<50} {'To':<25} Handoff")
+    click.echo("-" * 230)
     for e in rows:
         ts = str(e.get("timestamp") or e.get("created_at") or "—")[:19]
         actor = str(e.get("agent_id") or "—")[:24]
         atype = str(e.get("action_type") or "—")[:29]
-        intent = str(e.get("intent") or "")[:50]
+        intent = " ".join(str(e.get("intent") or "").split())[:50]  # one row per event
+        handoff, recipient = handoff_of(e)
         dispatch = str(e.get("dispatch_id") or "—")[:8]
         click.echo(f"{e.get('id', '—'):<7} {e.get('action_id') or '—':<36} {dispatch:<9} "
-                   f"{ts:<20} {actor:<25} {atype:<30} {intent}")
+                   f"{ts:<20} {actor:<25} {atype:<30} {intent:<50} "
+                   f"{recipient or '—':<25} {handoff or '—'}")
 
 
 # ---------------------------------------------------------------------------
@@ -3286,7 +3348,11 @@ def rebuild_fts():
     if backend["active_provider"] != "sqlite":
         click.echo("[warn] FTS rebuild is only relevant for the SQLite fallback store.")
         return
-    conn = _get_connection(default_db_path())
+    path = default_db_path()
+    if not Path(path).is_file():
+        click.echo(f"[error] rebuild-fts: no store at {path}; nothing was created", err=True)
+        sys.exit(1)
+    conn = _get_connection(path)
     try:
         conn.execute("INSERT INTO agent_events_fts(agent_events_fts) VALUES ('rebuild')")
         conn.commit()
@@ -3495,6 +3561,7 @@ def model_canary(catalog_name: str | None, all_catalogs: bool, live: bool):
             f"unknown provider catalog {missing[0]!r}; available: {available}"
         )
 
+    from core.engine import agent_runner
     from core.engine.execution_profile_router import ExecutionProfileRouter
     router = ExecutionProfileRouter()
     results: list[dict] = []
@@ -3569,6 +3636,7 @@ def model_canary(catalog_name: str | None, all_catalogs: bool, live: bool):
                 provider=selection.provider,
                 model=selection.model,
                 approved_candidates=selection.candidates,
+                has_adapter=agent_runner._ADAPTERS.__contains__,
             )
         )
     if not live:
@@ -3581,6 +3649,10 @@ def model_canary(catalog_name: str | None, all_catalogs: bool, live: bool):
         return
     payload: object = results if all_catalogs else results[0]
     click.echo(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    # One named catalog must pass. Of several, none may fail and at least one must pass.
+    statuses = {result["status"] for result in results}
+    if "failed" in statuses or "passed" not in statuses:
+        sys.exit(1)
 
 
 @main.command("route-metrics")
@@ -3803,6 +3875,12 @@ def run(
     is_flag=True,
     help="Replace the open dispatch of this agent and handoff: its receipt is then refused.",
 )
+@click.option(
+    "--preview",
+    is_flag=True,
+    help="Show the prompt, route and warnings the real call would give now. Writes nothing "
+         "and issues no dispatch.",
+)
 def prompt(
     project_id: str,
     agent_id: str | None,
@@ -3821,6 +3899,7 @@ def prompt(
     unit_id: str | None,
     mentions: tuple[str, ...],
     reissue: bool,
+    preview: bool,
 ):
     """Assemble and print the next agent's prompt for manual/provider-neutral mode.
 
@@ -3836,9 +3915,12 @@ def prompt(
         mas prompt proj-YYYYMMDD-NNN-mas-self-audit
         mas prompt proj-YYYYMMDD-NNN-mas-self-audit inquirer_agent
     """
+    if preview and reissue:
+        raise click.UsageError("--preview and --reissue exclude each other: a preview "
+                               "replaces no dispatch")
     _require_project(project_id)
 
-    state = _load_state(project_id)
+    state = preview_state(project_id) if preview else _load_state(project_id)
 
     if agent_id is None:
         from core.engine.orchestration_loop import OrchestrationLoop, LoopConfig
@@ -3887,9 +3969,19 @@ def prompt(
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
-    served_handoff_id = _serving_handoff(project_id, agent_id, handoff_id)
+    if preview:
+        from types import SimpleNamespace
+        from core.engine.handoff_engine import HandoffEngine
+
+        try:  # over the state already read: the manager's own load may write
+            served_handoff_id = HandoffEngine().serving_handoff(
+                SimpleNamespace(load=lambda: state), agent_id, handoff_id)
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+    else:
+        served_handoff_id = _serving_handoff(project_id, agent_id, handoff_id)
     open_ids = _open_dispatch_ids(project_id, agent_id, phase, served_handoff_id)
-    if open_ids and not reissue:
+    if open_ids and not reissue and not preview:
         from core.engine.dispatch_lookup import open_dispatch_refusal
         raise click.ClickException(open_dispatch_refusal(agent_id, open_ids))
     from core.engine import prompt_assembler
@@ -3897,18 +3989,20 @@ def prompt(
         project_id, agent_id, state, True,
         {**(unit_context or {}), prompt_assembler.SERVED_HANDOFF_KEY: served_handoff_id},
         selection.dispatch_id,
+        **({"preview": True} if preview else {}),
     )
     if isinstance(assembled_result, tuple):
         assembled, prompt_metadata = assembled_result
     else:  # Backward-compatible for integrations monkeypatching the helper.
         assembled, prompt_metadata = assembled_result, {}
-    router.record_route_selection(
-        project_id,
-        selection,
-        prompt_metadata=prompt_metadata,
-        served_handoff_id=served_handoff_id,
-    )
-    if open_ids:
+    if not preview:
+        router.record_route_selection(
+            project_id,
+            selection,
+            prompt_metadata=prompt_metadata,
+            served_handoff_id=served_handoff_id,
+        )
+    if open_ids and not preview:
         from core.engine.dispatch_lookup import supersede_dispatches
         supersede_dispatches(project_id, agent_id, phase, open_ids, selection.dispatch_id)
     if as_json:
@@ -3920,9 +4014,12 @@ def prompt(
             selection,
             prompt_metadata=prompt_metadata,
         )
+        if preview:
+            preview_envelope(envelope, bool(open_ids))
         click.echo(json.dumps(envelope, ensure_ascii=False))
         return
-    _emit_prompt(project_id, agent_id, assembled, selection)
+    _emit_prompt(project_id, agent_id, assembled, selection,
+                 preview_open=bool(open_ids) if preview else None)
 
 
 # ---------------------------------------------------------------------------

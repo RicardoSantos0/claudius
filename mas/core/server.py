@@ -330,11 +330,15 @@ def mas_dispatches(project_id: str, agent: str = "", since: str = "") -> str:
 def mas_events(project_id: str, action_type: str = "", limit: int = 20,
                event_id: str = "") -> str:
     """Recent events (oldest first) with numeric id, action UUID and dispatch id; event_id
-    (numeric or UUID) returns that one event. The CLI twins are `mas events` and `mas explain`."""
+    (numeric or UUID) returns that one event. handoff_id and to_agent are null where the
+    event carries none. The CLI twins are `mas events` and `mas explain`."""
+    from core.cli import handoff_of
     from core.engine import readers
 
-    return _yaml(readers.events(
-        project_id, action_type=action_type or None, limit=limit, event_id=event_id or None))
+    rows = readers.events(
+        project_id, action_type=action_type or None, limit=limit, event_id=event_id or None)
+    return _yaml([{**row, **dict(zip(("handoff_id", "to_agent"), handoff_of(row)))}
+                  for row in rows])
 
 
 @mcp.tool()
@@ -488,6 +492,7 @@ def mas_prompt_envelope(
     unit: str = "",
     mentions: list[str] | None = None,
     reissue: bool = False,
+    preview: bool = False,
 ) -> str:
     """Return a structured provider-neutral manual execution envelope as YAML.
 
@@ -497,9 +502,15 @@ def mas_prompt_envelope(
     unit and mentions add the unit's recorded rulings, as in mas_prompt; the envelope
     carries any warnings under `warnings`. mentions needs unit.
     While a dispatch of this agent and handoff is open in the phase the reply is an
-    Error naming it; reissue=True replaces it and its receipt is then refused."""
+    Error naming it; reissue=True replaces it and its receipt is then refused.
+    preview=True returns the same prompt, route, launch arguments and warnings and writes
+    nothing: the envelope has kind mas_manual_preview and no dispatch_id, and
+    dispatch.open_dispatch says whether a dispatch is open. It excludes reissue."""
     if mentions and not unit:
         return "Error: mentions needs unit (CLI: --mentions needs --unit)"
+    if preview and reissue:
+        return "Error: preview and reissue exclude each other: a preview replaces no dispatch"
+    from core.cli import preview_envelope, preview_state
     from core.engine.agent_ids import normalize_agent_id
     from core.engine.execution_profile_router import (
         ExecutionProfileRouter,
@@ -509,14 +520,14 @@ def mas_prompt_envelope(
     from core.engine.prompt_assembler import PromptAssembler
     from core.paths import mas_root
 
-    state = _sm(project_id).load()
+    state = preview_state(project_id) if preview else _sm(project_id).load()
     aid = (
         normalize_agent_id(agent_id) or agent_id
         if agent_id
         else OrchestrationLoop(LoopConfig(project_id=project_id))._determine_next_agent(state)
     )
     phase = state.get("core_identity", {}).get("current_phase", "")
-    assembler = PromptAssembler(agents_dir=mas_root().parent / "agents")
+    assembler = PromptAssembler(agents_dir=mas_root().parent / "agents", read_only=preview)
     unit_context, warnings = _unit_context(state, aid, unit, mentions)
     router = ExecutionProfileRouter()
     selection = router.resolve(
@@ -545,10 +556,12 @@ def mas_prompt_envelope(
             or None
         ),
     )
+    from types import SimpleNamespace
     from core.engine.handoff_engine import HandoffEngine
 
-    try:
-        served = HandoffEngine().serving_handoff(_sm(project_id), aid, handoff_id or None)
+    try:  # a preview reads the state already loaded: the manager's own load may write
+        sm = SimpleNamespace(load=lambda: state) if preview else _sm(project_id)
+        served = HandoffEngine().serving_handoff(sm, aid, handoff_id or None)
     except ValueError as exc:
         return f"Error: {str(exc).replace('--handoff-id', 'handoff_id')}"
     from core.engine.dispatch_lookup import (
@@ -558,30 +571,32 @@ def mas_prompt_envelope(
     )
 
     open_ids = open_dispatches(project_id, aid, phase, served)
-    if open_ids and not reissue:
+    if open_ids and not reissue and not preview:
         return f"Error: {open_dispatch_refusal(aid, open_ids).replace('--reissue', 'reissue=True')}"
     from core.engine import prompt_assembler
     prompt_text = assembler.assemble(
         aid, state, {**(unit_context or {}), prompt_assembler.SERVED_HANDOFF_KEY: served})
-    router.record_route_selection(
-        project_id,
-        selection,
-        prompt_metadata=assembler.last_prompt_metadata,
-        served_handoff_id=served,
-    )
-    if open_ids:
-        supersede_dispatches(project_id, aid, phase, open_ids, selection.dispatch_id)
-    try:
-        from core.db import record_prompt_estimate
-        record_prompt_estimate(
+    if not preview:
+        router.record_route_selection(
             project_id,
-            aid,
-            assembler.last_token_count,
-            metadata={**assembler.last_prompt_metadata, "dispatch_id": selection.dispatch_id},
-            note=f"MCP prompt-envelope preview assembled for {aid}",
+            selection,
+            prompt_metadata=assembler.last_prompt_metadata,
+            served_handoff_id=served,
         )
-    except Exception:
-        pass
+        if open_ids:
+            supersede_dispatches(project_id, aid, phase, open_ids, selection.dispatch_id)
+        try:
+            from core.db import record_prompt_estimate
+            record_prompt_estimate(
+                project_id,
+                aid,
+                assembler.last_token_count,
+                metadata={**assembler.last_prompt_metadata,
+                          "dispatch_id": selection.dispatch_id},
+                note=f"MCP prompt-envelope preview assembled for {aid}",
+            )
+        except Exception:
+            pass
     envelope = build_manual_envelope(
         project_id,
         aid,
@@ -592,6 +607,8 @@ def mas_prompt_envelope(
     )
     if warnings:
         envelope["warnings"] = [*envelope.get("warnings", []), *warnings]
+    if preview:
+        preview_envelope(envelope, bool(open_ids))
     return _yaml(envelope)
 
 
@@ -648,6 +665,7 @@ def mas_model_canary(catalog_name: str, live: bool = False) -> str:
     """Preview or explicitly run one bounded credentialed provider canary."""
     import os
 
+    from core.engine import agent_runner
     from core.engine.execution_profile_router import ExecutionProfileRouter
     from core.engine.model_canary import run_provider_canary
     from core.utils.config import load_config
@@ -721,6 +739,7 @@ def mas_model_canary(catalog_name: str, live: bool = False) -> str:
         provider=route.provider,
         model=route.model,
         approved_candidates=route.candidates,
+        has_adapter=agent_runner._ADAPTERS.__contains__,
     ))
 
 

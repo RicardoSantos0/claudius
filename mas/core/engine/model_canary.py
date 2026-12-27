@@ -30,12 +30,22 @@ def run_provider_canary(
     provider: str | None = None,
     model: str | None = None,
     approved_candidates: list[Mapping[str, Any]] | None = None,
+    has_adapter: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     """Run one opt-in bounded call without leaking request or credential data."""
     catalog_provider, catalog_model = _canary_target(catalog)
     provider = provider or catalog_provider
     model = model or catalog_model
     candidates = approved_candidates or [{"provider": provider, "model": model}]
+    # No adapter means no call can be made, whatever the credentials are.
+    if catalog.get("client_only") or (has_adapter and not has_adapter(provider)):
+        return {
+            "catalog": catalog_name,
+            "provider": provider,
+            "model": model,
+            "status": "unsupported",
+            "reason": "no_adapter",
+        }
     credential_env = str(catalog.get("credential_env") or "")
     credential = credential_lookup(credential_env) if credential_env else None
     if not credential:

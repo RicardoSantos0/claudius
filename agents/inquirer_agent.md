@@ -169,4 +169,14 @@ art:
 rsn: >                       # optional, max 100 words
   One-sentence reason.
 ```
+In `mas run`, the engine reads the specification from the wire key `specification`: while a gate field is missing, it records only the blank fields stated there. Put each field the user stated in that object, under the names of the intake gate (Step 2). A standard project needs all 7 required and 5 client-artifact fields; a lite project needs `problem_statement`, `scope_inclusions` (or `scope.files_to_change`), `scope_exclusions`, `success_criteria` and `constraints`:
+```yaml
+specification:
+  problem_statement: "..."
+  scope_inclusions: ["..."]
+  scope_exclusions: none
+  constraints: none
+  success_criteria: ["..."]
+```
+
 Omit empty lists and null fields. Human-facing text (CHECKPOINT.md, reports) uses prose — wire format is for agent-to-agent payloads only.

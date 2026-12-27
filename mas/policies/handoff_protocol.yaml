@@ -97,7 +97,7 @@ handoff_protocol:
     - "No agent may begin work on a task without an accepted handoff"
     - "The Scribe records every handoff in project memory"
     - "A live handoff record MUST be created and accepted BEFORE work on any phase begins — retroactive handoffs filed after-the-fact are a record integrity violation and will penalize the project score"
-    - "When delegating a phase with multiple tasks, batch all tasks into a single handoff to minimize overhead — one handoff per phase, not one per task"
+    - "When delegating a phase with multiple tasks, batch the tasks of one DeploymentPlan entry into one handoff to minimize overhead: one handoff per plan entry, not one per task"
     - "Retroactive handoffs are permitted for recovery only; they MUST be flagged with retroactive: true in the payload and logged as a quality finding"
 
   deployment_plan_routing:
@@ -111,4 +111,7 @@ handoff_protocol:
       - "Handoff payload MUST include hr_suggested_params from the plan entry when present"
       - "Each plan entry produces exactly one handoff — do not split or merge plan entries"
       - "Gap-certified entries do NOT produce handoffs; they produce spawn decisions or deferrals"
-      - "After all ready entries are dispatched, Master clears the pending deployment plan"
+      - "Each stored entry carries a plan_entry id that MAS mints; a delegation names the entry it serves with plan_entry (wire block or handoff payload)"
+      - "A new DeploymentPlan is merged with the stored one: an entry leaves only when a handoff from Master that names it is accepted or completed, or when a Master decision withdraws it; a repeated entry is stored once"
+      - "To withdraw an entry, Master records a decision whose related_to holds withdraw:<plan_entry id>; the entry leaves at the next merge"
+      - "Master does not clear the plan"

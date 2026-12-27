@@ -34,8 +34,10 @@ import logging
 import argparse
 import copy
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 
 if __package__ in (None, ""):  # run as a file path: make `core` importable
@@ -43,7 +45,8 @@ if __package__ in (None, ""):  # run as a file path: make `core` importable
 
 import yaml  # noqa: E402
 
-from core.paths import mas_root  # noqa: E402
+from core.engine.agent_ids import normalize_agent_id  # noqa: E402
+from core.paths import mas_root, repo_root  # noqa: E402
 from core.utils.token_counter import TokenCounter  # noqa: E402
 
 _token_counter = TokenCounter()
@@ -267,6 +270,41 @@ class EvaluationReport:
 # ---------------------------------------------------------------------------
 
 
+def _agent(name):
+    """The canonical id when a stored name is an agent's; any other value as stored."""
+    if not isinstance(name, str):
+        return name
+    names = _NAMES.get()
+    if names is not None and name in names:
+        return names[name]
+    found = normalize_agent_id(name)
+    known = re.fullmatch(r"\w+", found) and (repo_root() / "agents" / f"{found}.md").is_file()
+    result = found if known else name
+    if names is not None:
+        names[name] = result
+    return result
+
+
+# The answers of `_agent` during one scoring call. Looking for the agent file each time cost
+# seconds on a long history; nothing is kept after the call, so a new agent file is seen.
+_NAMES: ContextVar[dict | None] = ContextVar("mas_agent_names", default=None)
+
+
+def _names_once(function):
+    @wraps(function)
+    def run(*args, **kwargs):
+        if _NAMES.get() is not None:
+            return function(*args, **kwargs)
+        token = _NAMES.set({})
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _NAMES.reset(token)
+
+    return run
+
+
+@_names_once
 def governance_events(shared_state: dict, project_dir: Path | None = None) -> list[dict]:
     """Bypass-type events the recorded write rejections never saw (prop-007).
 
@@ -283,7 +321,8 @@ def governance_events(shared_state: dict, project_dir: Path | None = None) -> li
         if isinstance(d, dict) and d.get("source") == BYPASS_SOURCE:
             events.append({
                 "kind": "bypass_decision", "severity": "warning",
-                "agent_id": d.get("made_by") or d.get("agent_id") or "master_orchestrator",
+                "agent_id": _agent(
+                    d.get("made_by") or d.get("agent_id") or "master_orchestrator"),
                 "ref": str(d.get("decision_id") or d.get("id") or "")})
     log = project_dir / "logs" / "dispatch_guard.log" if project_dir else None
     if log and log.is_file():
@@ -295,11 +334,12 @@ def governance_events(shared_state: dict, project_dir: Path | None = None) -> li
             events.append({
                 "kind": "guard_" + parts[1],
                 "severity": "violation" if parts[1] == "block" else "warning",
-                "agent_id": agent, "ref": parts[0]})
+                "agent_id": _agent(agent), "ref": parts[0]})
     events.extend(receiptless_ingests(shared_state))
     return events
 
 
+@_names_once
 def receiptless_ingests(shared_state: dict) -> list[dict]:
     """Violation events for handoffs ingest created without an accepted receipt.
 
@@ -312,7 +352,8 @@ def receiptless_ingests(shared_state: dict) -> list[dict]:
         if isinstance(verification, dict) and not verification.get("accepted"):
             found.append({
                 "kind": "receiptless_ingest", "severity": "violation",
-                "agent_id": h.get("from_agent") or h.get("from") or "master_orchestrator",
+                "agent_id": _agent(
+                    h.get("from_agent") or h.get("from") or "master_orchestrator"),
                 "ref": str(h.get("handoff_id") or h.get("id") or "")})
     return found
 
@@ -331,6 +372,7 @@ def _is_delegation_record(handoff: dict) -> bool:
         return True
     return bool(_DELEGATION_RECORD.match(str(handoff.get("task_description") or "")))
 
+@_names_once
 def reliability_verdicts(handoff_history: list) -> dict:
     """Reliability rounds as the handoff payloads record them (prop-015); no kit is opened.
 
@@ -340,8 +382,8 @@ def reliability_verdicts(handoff_history: list) -> dict:
     rounds: list[dict] = []
     missing: list[str] = []
     for h in handoff_history:
-        replied = h.get("from_agent") == "reliability_engineer"
-        if not (replied or h.get("to_agent") == "reliability_engineer"):
+        replied = _agent(h.get("from_agent")) == "reliability_engineer"
+        if not (replied or _agent(h.get("to_agent")) == "reliability_engineer"):
             continue
         payload = h.get("payload") or {}
         verdict = str(payload.get("verdict") or "").lower()
@@ -816,6 +858,7 @@ class MetricsEngine:
     # Agent-level metrics
     # ------------------------------------------------------------------
 
+    @_names_once
     def score_task_completion_rate(
         self,
         agent_id: str,
@@ -823,8 +866,9 @@ class MetricsEngine:
     ) -> MetricResult:
         """For a given agent: completed / assigned * 100."""
         # A task with no assigned_to belongs to its proposed_agent.
+        agent_id = _agent(agent_id)
         assigned = [t for t in all_tasks
-                    if (t.get("assigned_to") or t.get("proposed_agent")) == agent_id]
+                    if _agent(t.get("assigned_to") or t.get("proposed_agent")) == agent_id]
         if not assigned:
             # prop-013-004: a vacuous 100 here inflated exemplary flags for every
             # agent on boards that track work via handoffs (assigned_to: null).
@@ -851,13 +895,15 @@ class MetricsEngine:
             exemplary=score > EXEMPLARY_THRESHOLD,
         )
 
+    @_names_once
     def score_handoff_quality(
         self,
         agent_id: str,
         handoff_history: list,
     ) -> MetricResult:
         """First-acceptance rate for handoffs FROM this agent."""
-        outgoing = [h for h in handoff_history if h.get("from_agent") == agent_id]
+        agent_id = _agent(agent_id)
+        outgoing = [h for h in handoff_history if _agent(h.get("from_agent")) == agent_id]
         if not outgoing:
             return MetricResult(
                 metric="handoff_quality",
@@ -882,6 +928,7 @@ class MetricsEngine:
             exemplary=score > EXEMPLARY_THRESHOLD,
         )
 
+    @_names_once
     def score_boundary_adherence(
         self,
         agent_id: str,
@@ -893,8 +940,9 @@ class MetricsEngine:
         `events` are the bypass-type events of `governance_events`, counted for the
         agent they are attributed to alongside its recorded write rejections.
         """
-        count = len([v for v in governance_violations if v.get("agent_id") == agent_id])
-        mine = [e for e in events or [] if e.get("agent_id") == agent_id]
+        agent_id = _agent(agent_id)
+        count = len([v for v in governance_violations if _agent(v.get("agent_id")) == agent_id])
+        mine = [e for e in events or [] if _agent(e.get("agent_id")) == agent_id]
         hard = sum(1 for e in mine if e["severity"] == "violation")
         count += hard
         warnings = len(mine) - hard
@@ -918,6 +966,7 @@ class MetricsEngine:
     # Communication efficiency metrics
     # ------------------------------------------------------------------
 
+    @_names_once
     def score_token_efficiency(
         self,
         handoff_history: list,
@@ -947,7 +996,7 @@ class MetricsEngine:
                 payload = h.get("payload") or h.get("p") or {}
                 t = _token_counter.count_dict(payload)
 
-            agent = h.get("from_agent") or h.get("from", "unknown")
+            agent = _agent(h.get("from_agent") or h.get("from", "unknown"))
             phase = h.get("phase") or h.get("ph", "unknown")
             tokens_by_agent[agent] = tokens_by_agent.get(agent, 0) + t
             tokens_by_phase[phase] = tokens_by_phase.get(phase, 0) + t
@@ -1098,6 +1147,7 @@ class MetricsEngine:
             ),
         )
 
+    @_names_once
     def score_governance_compliance(
         self,
         governance_violations: list,
@@ -1120,7 +1170,7 @@ class MetricsEngine:
 
         by_agent: dict[str, int] = {}
         for v in violations + hard:
-            a = v.get("agent_id", "unknown") if isinstance(v, dict) else "unknown"
+            a = _agent(v.get("agent_id", "unknown")) if isinstance(v, dict) else "unknown"
             by_agent[a] = by_agent.get(a, 0) + 1
         if count == 0:
             findings = "No governance violations."
@@ -1348,6 +1398,7 @@ class MetricsEngine:
     # Full report construction
     # ------------------------------------------------------------------
 
+    @_names_once
     def evaluate_project(
         self,
         project_id: str,
@@ -1473,6 +1524,7 @@ class MetricsEngine:
 
         return metrics
 
+    @_names_once
     def evaluate_agent(
         self,
         agent_id: str,
@@ -1490,6 +1542,7 @@ class MetricsEngine:
         the exemplary nor the probation flag. An agent with fewer than two applicable
         metrics gets neither flag whatever the floor, because one metric is no evidence.
         """
+        agent_id = _agent(agent_id)
         wf = shared_state.get("workflow", {})
         meta = shared_state.get("_meta", {})
 
@@ -1528,9 +1581,9 @@ class MetricsEngine:
         probation = overall < PROBATION_THRESHOLD
         note = ""
         n_tasks = sum(1 for t in tasks
-                      if (t.get("assigned_to") or t.get("proposed_agent")) == agent_id)
+                      if _agent(t.get("assigned_to") or t.get("proposed_agent")) == agent_id)
         n_handoffs = sum(1 for h in handoff_history
-                         if agent_id in (h.get("from_agent"), h.get("to_agent")))
+                         if agent_id in (_agent(h.get("from_agent")), _agent(h.get("to_agent"))))
         if len(live) < 2:
             note = (f"insufficient evidence: {len(live)} applicable metric(s); "
                     "a flag needs at least 2")
@@ -1583,7 +1636,7 @@ class MetricsEngine:
         agent_evals = [
             self.evaluate_agent(agent_id, shared_state, task_board_data,
                                 apply_floor=True, project_dir=project_dir)
-            for agent_id in agents_to_evaluate
+            for agent_id in dict.fromkeys(map(_agent, agents_to_evaluate))  # one row each
         ]
 
         total_violations = len(shared_state.get("_meta", {}).get("governance_violations", []))

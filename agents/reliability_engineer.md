@@ -211,7 +211,7 @@ Include a `tasks_completed: [<task-id>, ...]` field in your handoff payload.
 
 **Ruff lint gate (TP-milestone-d-002):** Before returning your handoff, run `uv run ruff check <package>/ --fix` and verify zero errors remain. Do not return a handoff with outstanding lint violations — they are caught in evaluation and scored against delivery quality.
 
-**One return handoff per phase (TP-milestone-b-003):** Create exactly ONE handoff back to master_orchestrator per phase return. Do not create a second handoff to acknowledge or confirm the first. All outcomes (tasks_completed, open questions, warnings) go in a single payload. A second return handoff for the same phase is a protocol violation.
+**One return handoff per handoff received (TP-milestone-b-003):** Create exactly ONE handoff back to master_orchestrator for each handoff you receive. Do not create a second handoff to acknowledge or confirm the first. All outcomes (tasks_completed, open questions, warnings) go in a single payload. A second return handoff for the same delegation is a protocol violation.
 
 ## Output Format
 

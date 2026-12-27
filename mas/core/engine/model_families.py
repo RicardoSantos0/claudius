@@ -82,13 +82,45 @@ def ceiling(
 
     A primary of another family has no version to compare: a `previous` fallback then
     stays below the newest known one, and any other is free.
+    The pin's provider does not matter: a fallback is never newer than the pin.
     """
-    provider = str(primary["provider"]).lower()
-    version = version_of(rule, _bare(provider, str(primary["model"]).lower()))
+    version = version_of(rule, _family_name(str(fallback["provider"]), str(primary["model"])))
     if fallback.get("previous"):
         return _text(version or max(map(_number, rule["known"])))
-    own = version and provider == str(fallback["provider"]).lower()
-    return _text(version) if own else None
+    return _text(version) if version else None
+
+
+def _family_name(provider: str, model: str) -> str:
+    """A pinned name as `provider` calls it: no `provider/`, date or `[1m]`."""
+    provider = provider.lower()
+    return _bare(provider, model.lower().removeprefix(f"{provider}/"))
+
+
+def same_model(
+    llm: Mapping[str, Any], catalog: Mapping[str, Any], surface: str, pin: Mapping[str, Any]
+) -> dict[str, str] | None:
+    """The pinned model under another name it can be called by, if there is one.
+
+    A model the catalog's families know goes to the catalog's own provider; any
+    other keeps its provider and only loses a date or `[1m]`.
+    """
+    provider, model = str(pin["provider"]), str(pin["model"])
+    own = str(
+        (surface == "opencode" and catalog.get("opencode_provider"))
+        or catalog.get("provider") or provider
+    )
+    name = _family_name(own, model)
+    for family in catalog.get("families", {}) or {}:
+        rule = catalog_families(llm, own, family)
+        if rule and version_of(rule, name):
+            if own != provider:  # LiteLLM calls need the API prefix
+                name = rule["launch_prefix"] + name.removeprefix(rule["prefix"])
+            break
+    else:
+        own, name = provider, _bare(provider.lower(), model)
+    if (own, name.lower()) == (provider, model.lower()) or catalog_families(llm, own, name):
+        return None
+    return {"provider": own, "model": name}
 
 
 def _render(rule: Mapping[str, Any], version: tuple[int, int]) -> str:

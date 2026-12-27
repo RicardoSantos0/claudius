@@ -39,6 +39,7 @@ class ParsedResponse:
     raw_wire: dict                       # full decoded wire dict (pass-through unknown keys)
     parse_errors: list[str] = field(default_factory=list)
     parse_warnings: list[str] = field(default_factory=list)
+    plan_entries: list[str] = field(default_factory=list)  # plan_entry, "" where none
 
     @property
     def next_agents_label(self) -> str:
@@ -149,6 +150,7 @@ class ResponseParser:
             raw_wire=wire,
             parse_errors=errors,
             parse_warnings=warnings,
+            plan_entries=self._extract_plan_entries(wire, errors),
         )
 
     # ------------------------------------------------------------------
@@ -260,6 +262,18 @@ class ResponseParser:
         if used and other and used != other:
             errors.append("deploy_and_deployment_plan_differ: deploy is used")
         return used or other
+
+    def _extract_plan_entries(self, wire: dict, errors: list[str]) -> list[str]:
+        """`plan_entry`: the id of the plan entry that the delegation serves, or with
+        next_agents a list of ids in the same order, "" or null where there is none."""
+        raw = wire.get("plan_entry")
+        if raw in (None, "", []):
+            return []
+        values = raw if isinstance(raw, list) else [raw]
+        if not all(v is None or isinstance(v, str) for v in values):
+            errors.append("plan_entry_unreadable: give the id as text")
+            return []
+        return [(v or "").strip().strip("`").strip().lower() for v in values]
 
     def _extract_skill_request(self, wire: dict) -> dict | None:
         """Extract and normalize skill_request/sk_req."""

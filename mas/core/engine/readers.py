@@ -13,6 +13,7 @@ A migrated project answers from its SQL row, so a read works with
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 from itertools import zip_longest
@@ -23,6 +24,8 @@ import yaml
 
 from core.engine.agent_ids import normalize_agent_id
 from core.utils.log_helpers import connect_readonly, payload_dispatch_id
+
+logger = logging.getLogger(__name__)
 
 
 def _sqlite_path() -> Path | None:
@@ -47,7 +50,8 @@ def _state_row(project_id: str) -> dict | None:
                 "SELECT state, render_hash FROM shared_states WHERE project_id = ?",
                 (project_id,),
             ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.DatabaseError as exc:
+        logger.warning("shared state in %s cannot be read: %s", path, exc)
         return None
     if row is None:
         return None
@@ -582,6 +586,16 @@ _WORD = re.compile(r"[A-Za-z0-9_-]{3,}")
 _COMMON_WORDS = frozenset(
     "and the for with from into that this not are was its has have all any but per one two "
     "each them then than only also must should when which will can may".split())
+_PHASE = ("(?:intake|specification|planning|capability_discovery|execution|review"
+          "|evaluation|improvement|closed)")
+# Task texts the engine writes when a reply names no work: the delegation record (now with a
+# colon, before with brackets), the ingest record and the autonomous loop's parallel dispatch.
+# The whole text has to match: a real task may begin with "Delegated to".
+_PLACEHOLDER_TASK = re.compile(
+    rf"\s*(?:Delegated to \S+(?::\s*requested by \S+ during {_PHASE}"
+    rf"|\s*\(requested by \S+ during {_PHASE}\))"
+    rf"|{_PHASE} phase output \(manual ingest\)"
+    rf"|Execute {_PHASE} tasks)\s*")
 
 
 def _words(text: str) -> list[str]:
@@ -594,11 +608,11 @@ def _short(text: Any) -> str:
 
 
 def _decision_lines(log: list, task: str, unit_terms: list[str], rule_ids: list[str],
-                    query: list[str], shown: str):
+                    query: list[str], shown: str, recent: bool = False):
     """One line per standing decision the dispatch calls for, most wanted first: those the
-    task names, then in turn the next of those naming the unit, those matching the task and
-    those that set a rule in scope. A superseded one, or one `shown` already lists, is left
-    out."""
+    task names, then in turn the next of those naming the unit, those matching the task, the
+    newest when `recent`, and those that set a rule in scope. A superseded one, or one `shown`
+    already lists, is left out."""
     from core.engine.standing_rules import best_matches
 
     records = [r for r in log if isinstance(r, dict) and _decision_field(r, "decision_id")]
@@ -613,7 +627,7 @@ def _decision_lines(log: list, task: str, unit_terms: list[str], rule_ids: list[
     # "other-project:d-001/name" is another log's decision, so only a bare prefix counts.
     setting = {m.group(1) for r in rule_ids if (m := re.match(r"(d-[\w-]+)(?=/|$)", r))}
     of_rules = [i for i in newest if ids[i] in setting]
-    turns = zip_longest(of_unit, best_matches(texts, query), of_rules)
+    turns = zip_longest(of_unit, best_matches(texts, query), newest if recent else [], of_rules)
 
     for index in dict.fromkeys([*named, *(i for turn in turns for i in turn)]):
         if index is None or f"- {ids[index]} (" in shown or _superseding_id(records, index):
@@ -624,9 +638,10 @@ def _decision_lines(log: list, task: str, unit_terms: list[str], rule_ids: list[
         yield f"- {ids[index]} ({date or 'undated'}): {_short(value)}"
 
 
-def _family_lines(project_id: str, target_area: str, query: list[str]):
+def _family_lines(project_id: str, target_area: str, query: list[str], pending: list | tuple = ()):
     """Close-summary lines, routed lessons and other projects' rules of the lineage family
-    (`mas init` files a project by the same function), best match first."""
+    (`mas init` files a project by the same function), best match first. `pending` holds
+    event rows not yet in the store, newest first, read as if they were."""
     from core.db import query_events
     from core.engine.cross_project import _parse, family_for
     from core.engine.standing_rules import LESSON_EVENT, RULES_EVENT, best_matches
@@ -637,7 +652,8 @@ def _family_lines(project_id: str, target_area: str, query: list[str]):
     lines: list[str] = []
     seen: set[tuple[str, str, str]] = set()
     for action in ("project_closed", LESSON_EVENT, RULES_EVENT):
-        for row in query_events(action_type=action, limit=100000):  # newest first
+        rows = [r for r in pending if r["action_type"] == action]
+        for row in [*rows, *query_events(action_type=action, limit=100000)]:  # newest first
             other = row["project_id"]
             if family_for(_parse(other)["slug"], areas.get(other)) != family:
                 continue
@@ -677,17 +693,22 @@ def _handoff_lines(history: list, serving_id: str, query: list[str]):
 
 
 def _task_memory(state: dict, agent_id: str, serving: dict, unit_terms: list[str],
-                 rule_ids: list[str], shown: str = "") -> str:
+                 rule_ids: list[str], shown: str = "", pending: list | tuple = ()) -> str:
     """The memory section of one dispatch, at most MEMORY_TOKENS; "" when nothing fits.
 
     The query is the agent's role, the serving handoff's task, the unit's names and the ids
-    of the rules in scope. `shown` is text the envelope already carries.
+    of the rules in scope. A blank or placeholder task text counts as no task: the project's
+    goal and target area take its place, and the newest decisions take turns with the rest.
+    `shown` is text the envelope already carries; `pending`, see _family_lines.
     """
     from core.utils.token_counter import TokenCounter
 
     project_id = str((state.get("core_identity") or {}).get("project_id") or "")
     definition = state.get("project_definition") or {}
     task = str(serving.get("task_description") or serving.get("task") or "")
+    no_task = not task.strip() or bool(_PLACEHOLDER_TASK.fullmatch(task))
+    if no_task:
+        task = ""
     subject = task or f"{definition.get('project_goal') or ''} {definition.get('target_area') or ''}"
     query = list(dict.fromkeys(
         [*_words(subject), agent_id, *(t.lower() for t in unit_terms), *rule_ids]))
@@ -695,9 +716,9 @@ def _task_memory(state: dict, agent_id: str, serving: dict, unit_terms: list[str
     history = (state.get("workflow") or {}).get("handoff_history") or []
     tiers = (
         ("Decisions (full text: mas decisions):",
-         lambda: _decision_lines(log, task, unit_terms, rule_ids, query, shown)),
+         lambda: _decision_lines(log, task, unit_terms, rule_ids, query, shown, no_task)),
         ("From close summaries and routed lessons:",
-         lambda: _family_lines(project_id, definition.get("target_area"), query)),
+         lambda: _family_lines(project_id, definition.get("target_area"), query, pending)),
         ("Earlier handoffs:",
          lambda: _handoff_lines(
              history, str(serving.get("handoff_id") or serving.get("id") or ""), query)),

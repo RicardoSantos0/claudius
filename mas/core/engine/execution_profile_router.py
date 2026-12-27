@@ -729,6 +729,13 @@ class ExecutionProfileRouter:
                     or candidate["model"]
                 )
             raw_candidates.append(candidate)
+        # A pin whose fallback is a family tries its own model first.
+        if len(raw_candidates) > 1 and model_families.catalog_families(
+            self.llm, raw_candidates[1]["provider"], raw_candidates[1]["model"]
+        ):
+            same = model_families.same_model(self.llm, catalog_cfg, surface, raw_candidates[0])
+            if same:
+                raw_candidates.insert(1, {**raw_candidates[0], **same})
         return raw_candidates
 
     @staticmethod

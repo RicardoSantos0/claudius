@@ -35,13 +35,25 @@ index, reason, and receipt requirement. The Anthropic reasoning chain is:
 1. `anthropic/opus`;
 2. the previous version of `opus`, only after `model_unavailable` or `refusal`.
 
-When the primary is an exact ID, for example one set by `MAS_REASONING_MODEL`, a
-fallback of its own family launches and accepts only versions below it, so a pin
-on `claude-opus-5-5` allows 5.5 and then 5, and one on `gpt-6.2-sol` allows 6.2
-and then 6.1. If nothing lies below, there is no fallback. A pin of another
-family leaves the fallback as configured, and keeps a previous-version fallback
-below the newest known version. A candidate that would launch the same model as
-an earlier one is dropped, so no route calls one model twice.
+When the primary is an exact ID, for example one set by `MAS_REASONING_MODEL`, and
+the profile has a family fallback, the pinned model is tried first under another
+name it can be called by. A model that a family of the catalog knows goes to the
+provider of the catalog, without `provider/`, snapshot date or `[1m]`, so
+`litellm` with `gpt-6.1-sol` under the `openai` catalog falls back to
+`openai/gpt-6.1-sol`. Any other model keeps its provider and only loses a date or
+`[1m]`. A pin that already has that name gains nothing, and neither does a profile
+without a fallback or a model given with `--model`, which means that model only.
+The added candidate takes the `on` conditions of the fallback. It is an exact model
+without a date, so the dispatch accepts other snapshots of that version, although
+the pinned snapshot itself still accepts only its own name.
+
+A family fallback after that accepts only versions below the pin of the same
+family, whatever provider the pin names, so a pin on `claude-opus-5-5` allows 5.5
+and then 5, and one on `gpt-6.2-sol` allows 6.2 and then 6.1. If nothing lies
+below, the family adds no fallback. A pin of another family leaves the fallback as
+configured, and keeps a previous-version fallback below the newest known version. A
+candidate that would launch the same model as an earlier one is dropped, so no
+route calls one model twice.
 
 Default routes name a model family, never a version, because vendors release new
 versions more often than the catalogs are reviewed:
@@ -185,7 +197,7 @@ command line, because it attests that a person checked the source page.
 
 ### Hosted open models for OpenCode
 
-OpenCode uses hosted open models only when they are asked for:
+OpenCode runs local open models unless hosted ones are asked for:
 
 ```powershell
 mas prompt <project-id> --surface opencode --catalog opencode_zen --json
@@ -210,7 +222,7 @@ Use the operator commands to inspect and test catalogs without exposing keys:
 mas model-catalogs
 mas model-canary --catalog openai          # preview; no provider call
 mas model-canary --all                     # preview every configured route
-mas model-canary --catalog openai --live   # explicit bounded call
+mas model-canary --catalog openai --live   # explicit bounded call; skipped and exit 1 if the key is absent
 ```
 
 Live canaries use a fixed prompt and require the provider to report a model that the
@@ -243,7 +255,7 @@ Each client surface has a route for the three tiers:
 | Codex | `astra` → `sol`, high effort | `sol`, medium | `luna`, low | `-m <model> -c model_reasoning_effort=<effort>` |
 | GitHub Copilot | `claude-sonnet-5.5` → `claude-sonnet-5` | `gemini-3.8-flash` | `gpt-6-luna` | `--model <model>` |
 | Antigravity | `gemini-helium-high` → `gemini-4-hydrogen-high` | `gemini-helium-medium` | `gemini-helium-low` | `agy --model <model>` |
-| OpenCode | selected catalog | selected catalog | selected catalog | `-m provider/model` |
+| OpenCode | Ollama catalog | Ollama catalog | Ollama catalog | `-m provider/model` |
 | Local | Ollama catalog | Ollama catalog | Ollama catalog | OpenAI-compatible endpoint |
 
 Codex needs no file in `~/.codex`: a `-c` value outranks a profile, and the global
@@ -254,9 +266,9 @@ unless its active host can select and report a model. A fallback renders the lau
 arguments again, so a client is never launched with the primary that was just
 rejected.
 
-OpenCode inherits the selected catalog. For local open models, which need no
-account key, pass `--catalog ollama`, set `MAS_OPENCODE_CATALOG=ollama`, or change
-`llm.surfaces.opencode.catalog`. An exclusion can name a Gemini model by the
+OpenCode uses the Ollama catalog, whose local open models need no account key. For
+another catalog pass `--catalog <name>`, set `MAS_OPENCODE_CATALOG`, or change
+`llm.surfaces.opencode.catalog`; `inherit` follows the selected catalog. An exclusion can name a Gemini model by the
 OpenCode provider or by the catalog provider: `google/...` and
 `litellm/gemini/...` both bind.
 

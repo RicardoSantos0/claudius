@@ -116,7 +116,9 @@ gap_certificates_issued: <int>
 deployment_recommendations_issued: <int>
 ```
 
-The DeploymentPlan is Master's routing table. Master issues one handoff per `ready` entry, in the order listed, unless Master has explicit written rationale to override an entry.
+The DeploymentPlan is Master's routing table. Master issues one handoff per `ready` entry, with that entry's tasks batched in it, in the order listed, unless Master has explicit written rationale to override an entry.
+
+MAS gives each stored entry a `plan_entry` id; do not write one yourself. A second plan is merged with the stored one, so list only the entries you add or change. An entry stays until a handoff from Master that names it is accepted or completed, or Master withdraws it, and a changed entry is a new entry that stands beside the old one.
 
 **Parallel dispatch guidance (parallel is the default)**: Mark entries `parallel: true` with a shared `parallel_group` **by default** whenever they are independent — i.e. no data dependency (none consumes another's output) AND disjoint `expected_outputs` (no shared files). This is the expected case for read-only/analysis fan-out and for delivery on separate files; mark it so, don't default to sequential. Use **sequential** (`parallel: false`) only when there is a real reason: a data dependency, or a shared-file / git / whole-tree-test hazard.
 

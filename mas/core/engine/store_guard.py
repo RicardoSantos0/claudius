@@ -35,9 +35,10 @@ def configured_db_path() -> Path | None:
 
 
 def default_audit_path() -> Path:
-    from core.engine.audit_logger import DEFAULT_LOG
+    """The log the default logger writes, which MAS_AUDIT_LOG may have moved."""
+    from core.engine.audit_logger import AuditLogger
 
-    return Path(DEFAULT_LOG)
+    return AuditLogger().log_path
 
 
 def _matches(folder: Path, patterns: list[str]) -> list[Path]:

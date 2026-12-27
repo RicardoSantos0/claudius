@@ -4,7 +4,7 @@
 
 system:
   name: "Governed Multi-Agent Delivery System"
-  version: "0.6.0"
+  version: "0.7.0"
   created_at: "2026-04-09T00:00:00Z"
   governance_mode: "strict"  # strict | permissive
 
@@ -340,10 +340,11 @@ llm:
           reasoning_effort: "low"
           launch_args: ["--model", "{model}"]
     opencode:
-      # Inherits the selected catalogue and exposes `-m provider/model`. Without cloud
-      # credentials set `catalog: "ollama"` here, MAS_OPENCODE_CATALOG or --catalog.
+      # Open models from the local Ollama catalogue, so launches need no account key.
+      # To use another catalogue set `catalog` here ("inherit" follows the selected
+      # one), MAS_OPENCODE_CATALOG or --catalog.
       adapter: "opencode_cli"
-      catalog: "inherit"
+      catalog: "ollama"
       enforcement_capability: "client_selectable"
       profiles: {}
     local:

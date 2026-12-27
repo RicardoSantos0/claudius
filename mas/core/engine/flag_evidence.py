@@ -9,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from core.engine.close_preflight import _hid, _parse, _status, _units_without_approval
-from core.engine.metrics_engine import _load_eval_policy, governance_events, receiptless_ingests
+from core.engine.metrics_engine import (
+    _agent, _load_eval_policy, governance_events, receiptless_ingests)
 from core.engine.task_board import load_units
 
 STALE_HANDOFF_DAYS = 60
@@ -30,6 +31,7 @@ def run_flag_evidence(state: dict, project_dir: Path, agent: str = "master_orche
                       now: datetime | None = None) -> list[Check]:
     """The five withdrawal checks for `agent`'s probation flag, in the order prop-007 lists them."""
     now = now or datetime.now(timezone.utc)
+    agent = _agent(agent)  # an alias and the canonical id are one agent, asked or stored
     history = (state.get("workflow") or {}).get("handoff_history") or []
     meta = state.get("_meta") or {}
 
@@ -49,7 +51,7 @@ def run_flag_evidence(state: dict, project_dir: Path, agent: str = "master_orche
     since = _parse(_load_eval_policy().get("agent_evaluation", {}).get("withdrawal", {})
                    .get("wrong_path_since"))
     mine = [v for key in ("governance_violations", "path_errors")
-            for v in (meta.get(key) or []) if v.get("agent_id") == agent]
+            for v in (meta.get(key) or []) if _agent(v.get("agent_id")) == agent]
     wrong = [v for v in mine if not since or not (when := _parse(_record_time(v))) or when >= since]
     earlier = len(mine) - len(wrong)
 

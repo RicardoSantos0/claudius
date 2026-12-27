@@ -718,6 +718,11 @@ def apply_ingest(
 
             # Persist wire-protocol decisions and artifact references in the canonical
             # projection as well as the handoff payload.
+            from core.engine.orchestration_loop import unknown_withdrawals
+            from core.engine.prompt_assembler import withdrawn_ids
+
+            if acting == "master_orchestrator":
+                warnings.extend(unknown_withdrawals(parsed.decisions, sm.load()))
             for decision in parsed.decisions:
                 normalized = dict(decision)
                 if "decision_id" not in normalized and normalized.get("id"):
@@ -730,6 +735,10 @@ def apply_ingest(
                     normalized["alternatives_considered"] = normalized["alt"]
                 if "related_to" not in normalized and "rel" in normalized:
                     normalized["related_to"] = normalized["rel"]
+                if acting != "master_orchestrator" and withdrawn_ids(normalized):
+                    normalized["decided_by"] = acting  # so that it withdraws nothing
+                    warnings.append("withdraw: ignored: only master_orchestrator withdraws "
+                                    "a plan entry")
                 appended = sm.append(
                     "master_orchestrator", "decisions", "decision_log", normalized
                 )
@@ -799,7 +808,23 @@ def apply_ingest(
             f"open, so ingest it again): {exc}"
         ) from exc
 
-    if parsed.next_action == "delegate" and parsed.next_agent:
+    delegating = parsed.next_action == "delegate" and parsed.next_agent
+    entry_id: dict = {}
+    if parsed.plan_entries:
+        if not delegating:
+            warnings.append("plan_entry ignored: the reply delegates nothing")
+        elif acting != "master_orchestrator":
+            warnings.append("plan_entry ignored: only master_orchestrator names a plan entry")
+        else:
+            from core.engine.orchestration_loop import resolve_plan_entries
+            from core.engine.prompt_assembler import PLAN_ENTRY
+
+            [entry], problems = resolve_plan_entries(
+                parsed.plan_entries, [parsed.next_agent], sm.load())
+            warnings.extend(problems)
+            if entry:
+                entry_id = {PLAN_ENTRY: entry[PLAN_ENTRY]}
+    if delegating:
         # master_orchestrator is the delegation authority (a worker cannot delegate itself).
         nxt = normalize_agent_id(parsed.next_agent) or parsed.next_agent
         try:
@@ -807,7 +832,7 @@ def apply_ingest(
                 sm=sm, from_agent="master_orchestrator", to_agent=nxt, phase=phase,
                 task_description=_delegation_task(parsed, nxt, acting, phase),
                 payload={"summary": parsed.reasoning or "delegation",
-                         "record_kind": "delegation",
+                         "record_kind": "delegation", **entry_id,
                          "artifacts_produced": [], "decisions_made": [],
                          "open_questions": [], "constraints_for_next": [],
                          "shared_state_fields_modified": []},

@@ -2,7 +2,7 @@
 
 This directory is a **local Codex marketplace** that makes OpenAI **Codex CLI** a first-class
 surface over the `claudius` MAS core, following the "one provider-agnostic core, many surfaces"
-model. It exposes the **66-tool `mas-server` MCP** inside Codex, the same governed engine Claude
+model. It exposes the **92-tool `mas-server` MCP** inside Codex, the same governed engine Claude
 Code reaches. The plugin bundles no skills; see [Skills](#skills).
 
 ```
