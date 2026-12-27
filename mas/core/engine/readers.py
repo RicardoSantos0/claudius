@@ -21,6 +21,7 @@ from typing import Any
 
 import yaml
 
+from core.engine.agent_ids import normalize_agent_id
 from core.utils.log_helpers import connect_readonly, payload_dispatch_id
 
 
@@ -265,7 +266,7 @@ def handoffs(
         }
         if status and record["status"] != status:
             continue
-        if agent and record["to_agent"] != agent:
+        if agent and normalize_agent_id(record["to_agent"]) != normalize_agent_id(agent):
             continue
         records.append(record)
     return records

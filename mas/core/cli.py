@@ -278,6 +278,8 @@ def _assemble_prompt(
 def _emit_prompt(project_id: str, agent_id: str, assembled: str, selection=None) -> None:
     header = f"# Agent: {agent_id}  |  Project: {project_id}\n# Prompt length: {len(assembled)} chars"
     if selection is not None:
+        for warning in selection.warnings:
+            header += f"\n# Warning: {warning}"
         header += (
             f"\n# Route: {selection.surface}/{selection.profile}/"
             f"{selection.provider}/{selection.model}/"
@@ -345,7 +347,7 @@ class _MasGroup(click.Group):
 
 
 @click.group(cls=_MasGroup)
-@click.version_option("0.5.1", prog_name="mas")
+@click.version_option("0.6.0", prog_name="mas")
 def main():
     """Governed Multi-Agent Delivery System."""
 
@@ -1043,6 +1045,16 @@ def doctor(project_id: str | None):
                 add("ok", "vector_backend", f"chromadb persistent store ready at {persist}")
     except Exception as exc:
         add("fail", "vector_backend", str(exc))
+
+    # Client surfaces against the models their clients list, and old catalogs.
+    from core.engine.catalog_update import catalog_checks
+    from core.engine.surface_check import doctor_checks
+
+    checks.extend(doctor_checks())
+    try:
+        checks.extend(catalog_checks())
+    except Exception as exc:
+        add("warn", "model_catalog_lifecycle", f"check failed: {exc}")
 
     # Project-health checks (only when project_id supplied)
     project_state: dict | None = None
@@ -2020,8 +2032,8 @@ def close(project_id: str, preflight_only: bool, force: bool, decision_id: str |
     findings = []
     if preflight_only or current_status != "closed":
         findings = run_preflight(project_id, state, project_dir, Path(_get_projects_dir()))
-        from core.engine.lifecycle_guard import intake_close_findings
-        findings += intake_close_findings(state, project_dir)
+        from core.engine.intake_checker import close_findings
+        findings += close_findings(state, project_dir)
     blocking = [f for f in findings if f.blocking]
     if preflight_only:
         for f in findings:
@@ -2178,9 +2190,11 @@ def close(project_id: str, preflight_only: bool, force: bool, decision_id: str |
         guard_result = LifecycleGuard().check_close(sm.project_dir, state)
         for warning in guard_result.warnings:
             click.echo(f"[warn] {warning.get('invariant')}: {warning.get('detail', '')}", err=True)
-        # A forced close already carries its decision past the pending-handoff finding.
+        # A forced close already carries its decision past the pending-handoff finding, and
+        # a closed project got past it: closing again is how a lost event is recorded.
         violations = [v for v in guard_result.violations
-                      if not (forced and v.get("invariant") == "no-close-with-open-handoffs")]
+                      if not ((forced or current_status == "closed")
+                              and v.get("invariant") == "no-close-with-open-handoffs")]
         if violations:
             for violation in violations:
                 click.echo(f"[error] {violation.get('invariant')}: {violation}", err=True)
@@ -2190,13 +2204,13 @@ def close(project_id: str, preflight_only: bool, force: bool, decision_id: str |
     except Exception as exc:
         click.echo(f"[warn] Close invariant check failed: {exc}", err=True)
 
+    # The clean-up and the event are separate steps: a failed clean-up loses no event.
     try:
         from core.engine.event_recorder import EventRecorder
-        er = EventRecorder()
         delete_on_close = retention.get("delete_on_close", True)
         keep_latest = int(retention.get("keep_latest_after_close", 0) or 0)
         deleted = sm.cleanup_snapshots(keep_latest=keep_latest) if delete_on_close else []
-        er.record_simple(
+        EventRecorder().record_simple(
             project_id=project_id,
             actor="master_orchestrator",
             action_type="snapshots_cleaned",
@@ -2209,7 +2223,14 @@ def close(project_id: str, preflight_only: bool, force: bool, decision_id: str |
         )
         if deleted:
             click.echo(f"[ok] Cleaned {len(deleted)} snapshot(s).")
-        er.record_simple(
+    except Exception as exc:
+        click.echo(f"[warn] Snapshot clean-up failed: {exc}", err=True)
+
+    recorded, cause = "", "the event store refused the write"
+    try:
+        from core.engine.event_recorder import EventRecorder
+        # record_simple returns "" rather than raise when the write fails.
+        recorded = EventRecorder().record_simple(
             project_id=project_id,
             actor="master_orchestrator",
             action_type="project_closed",
@@ -2225,7 +2246,7 @@ def close(project_id: str, preflight_only: bool, force: bool, decision_id: str |
             },
         )
     except Exception as exc:
-        click.echo(f"[warn] Post-close event recording failed: {exc}", err=True)
+        cause = str(exc)
 
     try:
         from core.utils.registry_seed import default_db_path, seed
@@ -2233,6 +2254,13 @@ def close(project_id: str, preflight_only: bool, force: bool, decision_id: str |
         click.echo("[ok] DB registry re-seeded.")
     except Exception as exc:
         logger.debug("registry re-seed failed (best-effort; close not blocked): %s", exc)
+
+    if not recorded:
+        click.echo(
+            f"[error] The close is incomplete: the project is closed, but its project_closed "
+            f"event was not recorded ({cause}), so the shared memory does not hold "
+            f"PROJECT_SUMMARY.md. Run `mas close {project_id}` again to record it.", err=True)
+        sys.exit(1)
 
 
 @main.command("handoff-complete")
@@ -2821,7 +2849,7 @@ def sync(project_id: str | None, dry_run: bool):
             click.echo(f"[skip] {describe_owner(project_id, owner)}")
             return
         res = reconcile_project(project_id, state, db_path=active_db_path(),
-                                 dry_run=dry_run)
+                                 dry_run=dry_run, projects_dir=projects_dir)
         added = res.get("added", 0)
         verb = "would repair" if dry_run else "repaired"
         if added:
@@ -2982,11 +3010,10 @@ def check_config():
                         explicit_profile="standard",
                         provider_catalog=catalog_name,
                     )
-                add(
-                    "ok",
-                    "model_catalog_lifecycle",
-                    f"{len(catalogs)} catalog(s) active and within validation age",
-                )
+                from core.engine.catalog_update import catalog_checks
+
+                for line in catalog_checks(system_config):
+                    add(*line)
             except ValueError as exc:
                 add("fail", "model_catalog_lifecycle", str(exc))
         except yaml.YAMLError as e:
@@ -3399,8 +3426,21 @@ def migrate_graph():
 # ---------------------------------------------------------------------------
 
 @main.command("model-catalogs")
-def model_catalogs():
-    """List configured model catalogs and validate their lifecycle metadata."""
+@click.option("--update", is_flag=True, default=False,
+              help="Refresh dates and versions from the model lists.")
+@click.option("--reviewed", is_flag=True, default=False,
+              help="With --update NAME: set the date after checking the source page.")
+@click.argument("name", required=False, default=None)
+def model_catalogs(update: bool, reviewed: bool, name: str | None):
+    """List configured model catalogs, or update them with --update [NAME]."""
+    if update:
+        from core.engine.catalog_update import update_catalogs
+
+        code, report = update_catalogs(name, reviewed)
+        click.echo(report)
+        sys.exit(code)
+    if name or reviewed:
+        raise click.ClickException("NAME and --reviewed go with --update")
     from core.engine.execution_profile_router import ExecutionProfileRouter
     from core.utils.config import load_config
 
@@ -3411,6 +3451,7 @@ def model_catalogs():
     router = ExecutionProfileRouter()
     click.echo("catalog      lifecycle  validated   provider   standard model")
     click.echo("-" * 76)
+    warnings: list[str] = []
     for name, catalog in sorted(catalogs.items()):
         try:
             route = router.resolve(
@@ -3426,6 +3467,9 @@ def model_catalogs():
             f"{str(catalog.get('validated_at', '')):<11} {route.provider:<10} "
             f"{route.family or route.model}"
         )
+        warnings.extend(route.warnings)
+    for warning in warnings:
+        click.echo(f"warning: {warning}")
 
 
 @main.command("model-canary")
@@ -4079,6 +4123,8 @@ def ingest(
         nxt = pend[0].get("to_agent") or pend[0].get("to") or loop._determine_next_agent(state)
     else:
         nxt = loop._determine_next_agent(state)
+    from core.engine.agent_ids import normalize_agent_id
+    nxt = normalize_agent_id(nxt) or nxt
     click.echo(f"\n# NEXT: run this prompt in any LLM, then `mas ingest {project_id}` again\n")
     from core.engine.execution_profile_router import ExecutionProfileRouter
     router = ExecutionProfileRouter()

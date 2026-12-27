@@ -52,6 +52,9 @@ versions more often than the catalogs are reviewed:
 | OpenAI and Codex | `astra`, then `sol` | `sol` | `luna` |
 | Gemini / LiteLLM | `flash`, then the previous `flash` | `flash` | `flash-lite` |
 
+The Ollama catalog names exact local tags, and the opt-in catalog `opencode_zen`
+names [hosted open models](#hosted-open-models-for-opencode).
+
 Fable is declared as a family but is in no default route, because it draws on usage
 credits: it runs only through a complete override pair (`--provider anthropic
 --model fable`, or `MAS_REASONING_PROVIDER` with `MAS_REASONING_MODEL`). The known
@@ -141,9 +144,67 @@ Install `claudius[providers]` for both. Manual/MCP envelopes can still recommend
 these catalog targets without the SDK because the host surface performs the call.
 
 Each catalog carries `source_url`, `validated_at`, `lifecycle_state`, and
-`credential_env`. When lifecycle checks are enabled, MAS rejects inactive,
-future-dated, stale, or unprovenanced catalogs. Runtime validation uses the current
-date; a fixed date is supported only through injected test configuration.
+`credential_env`. When lifecycle checks are enabled, MAS rejects a catalog that is
+inactive, has no HTTPS source, has a missing or malformed date, or is dated in the
+future, because each is a mistake in the file. A catalog older than
+`llm.routing.catalog_lifecycle.max_age_days` still routes and warns, because age
+alone does not show that a model is gone. The warning names the catalog, its date,
+its age and the command that updates it. It appears in the prompt envelope under
+`warnings`, in the header of `mas prompt`, in `mas doctor` and in
+`mas model-catalogs`, and an autonomous run logs it once. Runtime validation uses
+the current date; a fixed date is supported only through injected test configuration.
+
+### Updating a catalog
+
+```powershell
+mas model-catalogs --update            # every catalog
+mas model-catalogs --update openai     # one catalog
+mas model-catalogs --update anthropic --reviewed
+```
+
+For each catalog the command reads the first list it can without new credentials
+or cost: the Codex model cache for OpenAI, `ollama list` for Ollama,
+`opencode models` for the provider of the catalog, then the model list of the
+provider when its `credential_env` is already set. When every model of the
+catalog routes is listed, `validated_at` becomes today and newer versions of the
+declared families are added, newest first. Previews, dated snapshots and variants
+are not versions. When a routed model is missing, the catalog is left as it is
+and the report shows what the list offers; the command never picks a replacement.
+
+When no list can be read, check the source page and run the command with a name
+and `--reviewed`, which sets the date without reading any list. This is the usual
+case for Anthropic without `ANTHROPIC_API_KEY`, because Claude Code keeps no
+model list.
+
+Only the affected lines of `system_config.yaml` change, and the file is replaced
+atomically. A read-only file, a file changed while the list was read, or a layout
+the line edit cannot handle leaves it untouched. The command exits 0 when every
+catalog it handled was updated or already current, and 1 otherwise. The MCP tool
+`mas_model_catalogs` takes `update` and `name`. `--reviewed` exists only on the
+command line, because it attests that a person checked the source page.
+
+### Hosted open models for OpenCode
+
+OpenCode uses hosted open models only when they are asked for:
+
+```powershell
+mas prompt <project-id> --surface opencode --catalog opencode_zen --json
+```
+
+| Reasoning | Standard | Economy |
+|---|---|---|
+| `opencode/kimi-k3` → `opencode/minimax-m3` | `opencode/minimax-m3` | `opencode/minimax-m3` |
+
+The prompt goes to a third party, and OpenCode Zen needs a key
+(`OPENCODE_API_KEY`) and credit. Both models publish their weights and had a
+zero-retention statement on 2026-12-26. Some free Zen models may use the data for
+training, so none is in the catalog. The Go subscription uses the model prefix
+`opencode-go/`, which needs a catalog of its own. No default route or fallback
+reaches this catalog. `mas run` refuses it, because no adapter serves it, and a
+live canary does not pass for it. To check these routes with `mas doctor`, set
+`MAS_OPENCODE_CATALOG=opencode_zen`; the check then reads `opencode models`.
+
+Use the operator commands to inspect and test catalogs without exposing keys:
 
 ```powershell
 mas model-catalogs
@@ -174,20 +235,57 @@ mas prompt <project-id> --surface opencode --catalog gemini --json
 mas prompt <project-id> --surface local --provider openai --model my-local-model --json
 ```
 
-Claude uses the Anthropic catalog. Codex launches `--profile mas-<tier> -m
-<model>`, where `~/.codex/mas-<tier>.config.toml` pins the model and reasoning
-effort. Copilot uses its own dotted selector ids with `--model`, and Antigravity,
-which replaces the Gemini CLI, uses `agy --model`. OpenCode inherits the catalog
-and receives `-m provider/model`. The local surface uses the Ollama catalog. A
-fallback re-renders the launch arguments, so a client is never launched with the
-primary model it just rejected. GitHub Copilot remains advisory unless its active
-host can select and report a model.
+Each client surface has a route for the three tiers:
 
-Map client surfaces to the models the installed client actually lists
-(`agy models`, `opencode models`, the Copilot model picker,
-`~/.codex/models_cache.json`) rather than to vendor documentation: an account's
-catalog can differ from the public list, and Copilot silently substitutes
-another model for an unknown `--model`.
+| Surface | Reasoning | Standard | Economy | Launched as |
+|---|---|---|---|---|
+| Claude Code | `opus` → previous `opus` | `sonnet` | `haiku` | Agent tool `model` |
+| Codex | `astra` → `sol`, high effort | `sol`, medium | `luna`, low | `-m <model> -c model_reasoning_effort=<effort>` |
+| GitHub Copilot | `claude-sonnet-5.5` → `claude-sonnet-5` | `gemini-3.8-flash` | `gpt-6-luna` | `--model <model>` |
+| Antigravity | `gemini-helium-high` → `gemini-4-hydrogen-high` | `gemini-helium-medium` | `gemini-helium-low` | `agy --model <model>` |
+| OpenCode | selected catalog | selected catalog | selected catalog | `-m provider/model` |
+| Local | Ollama catalog | Ollama catalog | Ollama catalog | OpenAI-compatible endpoint |
+
+Codex needs no file in `~/.codex`: a `-c` value outranks a profile, and the global
+default stays as it is. Antigravity replaces the Gemini CLI; its ids are exact and
+carry their effort level. Copilot selectors are its own dotted ids, and Copilot
+silently substitutes another model for an unknown `--model`; it stays advisory
+unless its active host can select and report a model. A fallback renders the launch
+arguments again, so a client is never launched with the primary that was just
+rejected.
+
+OpenCode inherits the selected catalog. For local open models, which need no
+account key, pass `--catalog ollama`, set `MAS_OPENCODE_CATALOG=ollama`, or change
+`llm.surfaces.opencode.catalog`. An exclusion can name a Gemini model by the
+OpenCode provider or by the catalog provider: `google/...` and
+`litellm/gemini/...` both bind.
+
+The Agent tool of Claude Code accepts only `sonnet`, `opus`, `haiku` and `fable`.
+A Claude envelope therefore carries `enforcement.agent_tool_model`, which is that
+alias, or null when the route is an exact id such as a previous version. In both
+cases `enforcement.instruction` names the exact ids the tool cannot take and how
+to run them: `claude --model <id>`, or a session started with
+`CLAUDE_CODE_SUBAGENT_MODEL=<id>`.
+
+### Checking the routes against the clients
+
+A route can name a model that its client no longer offers. `mas doctor` compares
+each surface and tier, fallbacks included, with the list the client keeps or
+prints, and reports one of `ok`, `model not listed`, `client not installed` or
+`list not readable`. The check writes nothing, waits at most ten seconds for each
+client and never makes `mas doctor` fail. `MAS_SURFACE_CHECK=off` skips it.
+
+| Surface | List read |
+|---|---|
+| Codex | `models_cache.json` in `~/.codex` or `$CODEX_HOME` |
+| GitHub Copilot | the model cache in the VS Code `state.vscdb` |
+| Antigravity | `agy models`, with `agy` found on PATH or in `~/.gemini/bin` |
+| OpenCode | `opencode models` |
+| Local | `ollama list` |
+| Claude Code | none, so an installed client reads `list not readable` |
+
+Change a route when the client list changes, not when vendor documentation does:
+the catalog of an account can differ from the public one.
 
 Manual accuracy has four distinct claims:
 
@@ -214,7 +312,8 @@ missing required receipt blocks state change. Legacy projects without a
 persisted selection remain compatible. Autonomous `mas run` is
 `engine_enforced` and checks provider-reported identity.
 
-Claude Code custom-agent invocation should pass the envelope model explicitly.
+Claude Code custom-agent invocation should pass `enforcement.agent_tool_model`
+explicitly, or follow `enforcement.instruction` when it is null.
 The `CLAUDE_CODE_SUBAGENT_MODEL` environment setting has higher precedence than
 per-invocation and frontmatter settings, so the receipt remains necessary.
 The envelope lists `accepted_families` beside `accepted_models`.

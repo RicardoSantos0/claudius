@@ -121,8 +121,20 @@ def describe_owner(project_id: str, owner: str) -> str:
     return f"{project_id}: owned by machine '{owner}'; run `mas sync` there."
 
 
+def _summary_fields(project_id: str, projects_dir: Path) -> dict:
+    """The shared memory a repaired close event carries, or why it carries none."""
+    from core.utils.config import resolve_project_dir
+
+    path = resolve_project_dir(project_id, projects_root=projects_dir) / "PROJECT_SUMMARY.md"
+    try:
+        return {"project_summary_path": str(path),
+                "project_summary": path.read_text(encoding="utf-8")}
+    except (OSError, UnicodeError) as exc:
+        return {"project_summary_missing": f"{path} could not be read ({type(exc).__name__})"}
+
+
 def reconcile_project(project_id: str, state: dict, db_path: Path | None = None,
-                      dry_run: bool = False) -> dict:
+                      dry_run: bool = False, projects_dir: Path | None = None) -> dict:
     """Synthesize missing canonical events for one project. Returns a summary dict.
 
     A project owned by another machine gets nothing: its events travel in the handover."""
@@ -179,12 +191,14 @@ def reconcile_project(project_id: str, state: dict, db_path: Path | None = None,
     # 4. project_closed — only if status closed and not natively recorded
     key = "project_closed"
     if ci.get("status") == "closed" and key not in existing:
+        summary = _summary_fields(project_id, projects_dir or PROJECTS_DIR)
         planned.append((
             key,
             "project_closed",
-            "Project closed (reconciled)",
+            "Project closed (reconciled"
+            + ("; no PROJECT_SUMMARY.md)" if "project_summary_missing" in summary else ")"),
             {"reconciled": True, "reconcile_key": key,
-             "final_phase": ci.get("current_phase", "closed")},
+             "final_phase": ci.get("current_phase", "closed"), **summary},
         ))
 
     if not dry_run:
@@ -294,7 +308,8 @@ def reconcile_all(db_path: Path | None = None, dry_run: bool = False,
         owner = foreign_owner(state)
         if owner:
             skipped.append({"project_id": pid, "owner": owner})
-        results.append(reconcile_project(pid, state, db_path=db_path, dry_run=dry_run))
+        results.append(reconcile_project(pid, state, db_path=db_path, dry_run=dry_run,
+                                         projects_dir=projects_dir))
 
     total_added = sum(r.get("added", 0) for r in results)
     touched = [r for r in results if r.get("added", 0) > 0]

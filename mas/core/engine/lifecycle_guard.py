@@ -406,7 +406,10 @@ def cadence_overdue(state: dict, now: datetime | None = None) -> dict | None:
     history = (state.get("workflow", {}) or {}).get("handoff_history", []) or []
     if evaluation.get("performance_metrics") or evaluation.get("quality_findings"):
         return None
-    if any((h.get("to_agent") or h.get("to")) == "evaluator_agent" for h in history):
+    from core.engine.agent_ids import normalize_agent_id
+
+    if any(normalize_agent_id(h.get("to_agent") or h.get("to")) == "evaluator_agent"
+           for h in history):
         return None
     created = _parse_time(ci.get("created_at"))
     days = ((now or datetime.now(timezone.utc)) - created).days if created else 0

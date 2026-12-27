@@ -7,10 +7,11 @@ standard, economy); this module resolves the configured provider and model.
 
 from __future__ import annotations
 
+import logging
 import os
 import uuid
 import warnings
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from typing import Any, Literal, Mapping
 
@@ -19,6 +20,11 @@ from core.utils.config import load_config
 
 ExecutionProfile = Literal["reasoning", "standard", "economy"]
 VALID_PROFILES: tuple[ExecutionProfile, ...] = ("reasoning", "standard", "economy")
+# The only values the `model` parameter of Claude Code's Agent tool accepts.
+AGENT_TOOL_MODELS = ("sonnet", "opus", "haiku", "fable")
+logger = logging.getLogger(__name__)
+# Catalog warnings an autonomous run has already logged; one run is one process.
+_LOGGED: set[str] = set()
 
 
 class RouteConfigurationError(ValueError):
@@ -64,6 +70,8 @@ class RouteSelection:
     verification_required: bool
     legacy_fallback: bool = False
     model_source: str = "configured"
+    # Absent from selections stored before release 6.
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def family(self) -> str | None:
@@ -215,8 +223,20 @@ class ExecutionProfileRouter:
                 f"available catalogs: {available}"
             )
         catalog_cfg = catalogs.get(catalog_name, {}) or {}
+        notes: list[str] = []
         if catalog_name:
-            self._validate_catalog_lifecycle(catalog_name, catalog_cfg)
+            stale = self._validate_catalog_lifecycle(catalog_name, catalog_cfg)
+            if stale:
+                notes.append(stale)
+                if live and stale not in _LOGGED:  # a provider call follows
+                    _LOGGED.add(stale)
+                    logger.warning(stale)
+        if live and surface is None and catalog_cfg.get("client_only"):
+            raise RouteConfigurationError(
+                f"provider catalog {catalog_name!r} is launched by the OpenCode client only: "
+                "`mas run` has no adapter for it. Use `mas prompt <project-id> --surface "
+                f"opencode --catalog {catalog_name}`."
+            )
         catalog_target = (catalog_cfg.get("profiles", {}) or {}).get(profile)
         if catalog_name and catalog_target is None:
             available_profiles = ", ".join(
@@ -248,7 +268,11 @@ class ExecutionProfileRouter:
         surface_target = (surface_cfg.get("profiles", {}) or {}).get(profile)
         if isinstance(surface_target, str):
             surface_target = {"model": surface_target}
-        catalog_explicit = bool(provider_catalog or surface_catalog_env or os.getenv("MAS_MODEL_CATALOG"))
+        # Naming a surface's own catalog changes nothing: its profiles keep their
+        # launch arguments and effort.
+        catalog_explicit = catalog_name != configured_surface_catalog and bool(
+            provider_catalog or surface_catalog_env or os.getenv("MAS_MODEL_CATALOG")
+        )
         profile_target = (
             catalog_target
             if catalog_explicit and catalog_target
@@ -388,10 +412,14 @@ class ExecutionProfileRouter:
             )
         # Rendered from the selected candidate, so a client is never launched
         # with a model that was just rejected.
-        launch_args = [
-            str(value).format(provider=provider, model=model, profile=profile)
-            for value in launch_template
-        ]
+        launch_args: list[str] = []
+        for value in map(str, launch_template):
+            if "{effort}" in value and not reasoning_effort:
+                del launch_args[-1:]  # the flag that would have carried it
+                continue
+            launch_args.append(value.format(
+                provider=provider, model=model, profile=profile, effort=reasoning_effort
+            ))
         if surface_name == "opencode" and (selected_index or not launch_args):
             selector = model if "/" in model else f"{provider}/{model}"
             launch_args = ["-m", selector]
@@ -427,6 +455,7 @@ class ExecutionProfileRouter:
             verification_required=verification_required,
             legacy_fallback=legacy_fallback,
             model_source=str(selected.get("model_source") or "configured"),
+            warnings=notes,
         )
 
     def build_manual_envelope(
@@ -464,7 +493,7 @@ class ExecutionProfileRouter:
             "project_id": project_id,
             "agent_id": agent_id,
             "phase": phase,
-            "routing": selection.to_dict(),
+            "routing": {k: v for k, v in selection.to_dict().items() if k != "warnings"},
             "dispatch": {
                 "dispatch_id": selection.dispatch_id,
                 "status": "selected",
@@ -505,9 +534,40 @@ class ExecutionProfileRouter:
             },
             "prompt": prompt,
         }
+        if selection.warnings:
+            envelope["warnings"] = list(selection.warnings)
+        if selection.surface == "claude":
+            self._state_agent_tool_limit(envelope["enforcement"], selection, approved)
         if prompt_metadata:
             envelope["prompt_metadata"] = prompt_metadata
         return envelope
+
+    @staticmethod
+    def _state_agent_tool_limit(
+        enforcement: dict[str, Any],
+        selection: RouteSelection,
+        approved: list[dict[str, Any]],
+    ) -> None:
+        """Say what Claude Code can be given: the Agent tool refuses exact IDs."""
+        model = selection.model
+        alias = model if model in AGENT_TOOL_MODELS else None
+        enforcement["agent_tool_model"] = alias
+        note = ""
+        if alias is None:
+            note = (
+                f" The Claude Code Agent tool accepts only {', '.join(AGENT_TOOL_MODELS)}, "
+                f"so it cannot be passed {model}: run the prompt with "
+                f"`claude --model {model}`, or start the session with "
+                f"CLAUDE_CODE_SUBAGENT_MODEL={model} and pass no model to the Agent tool."
+            )
+        for candidate in approved:
+            other = str(candidate["model"])
+            if other != model and other not in AGENT_TOOL_MODELS:
+                note += (
+                    f" The Agent tool cannot run the fallback {other}: after "
+                    f"unavailability or refusal, use `claude --model {other}`."
+                )
+        enforcement["instruction"] += note
 
     def record_route_selection(
         self,
@@ -591,6 +651,9 @@ class ExecutionProfileRouter:
 
         offline = resolve(False)
         action_id = self.record_route_selection("mas-system", offline)
+        catalog = (self.llm.get("provider_catalogs", {}) or {}).get(catalog_name, {}) or {}
+        if catalog.get("client_only"):  # no adapter, so nothing to list or launch
+            return offline, action_id
         selection = resolve(True)
         if selection.model != offline.model:
             action_id = self.record_route_selection("mas-system", selection)
@@ -704,10 +767,11 @@ class ExecutionProfileRouter:
 
     def _validate_catalog_lifecycle(
         self, catalog_name: str, catalog: dict[str, Any]
-    ) -> None:
+    ) -> str | None:
+        """Raise on a mistake in the metadata; return a warning when it is only old."""
         policy = self.routing.get("catalog_lifecycle", {}) or {}
         if not policy.get("enabled", False):
-            return
+            return None
         source = str(catalog.get("source_url") or "")
         if not source.startswith("https://"):
             raise RouteConfigurationError(
@@ -744,9 +808,12 @@ class ExecutionProfileRouter:
                 f"provider catalog {catalog_name!r} lifecycle validation is future-dated"
             )
         if age_days > max_age_days:
-            raise RouteConfigurationError(
-                f"provider catalog {catalog_name!r} lifecycle metadata is stale"
+            return (
+                f"model catalog {catalog_name!r} was last validated on {raw_validated}, "
+                f"{age_days} days ago (limit {max_age_days}); update it with "
+                f"`mas model-catalogs --update {catalog_name}`"
             )
+        return None
 
     def _profile_target(self, profile: ExecutionProfile) -> tuple[str, str]:
         raw = self._configured_profile_target(profile) or {}

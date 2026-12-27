@@ -96,24 +96,22 @@ Include the gap in the DeploymentPlan as a blocked entry with `status: gap_certi
 After processing all needs, assemble a single **DeploymentPlan** and return it in the handoff to Master:
 
 ```yaml
-deployment_plan:
-  project_id: "<project_id>"
-  produced_by: hr_agent
-  entries:
-    - need: "<need description>"
-      status: "ready"            # or "gap_certified" | "probation_risk"
-      recommended_agent: "<agent_id>"
-      task_description: "<task for Master to assign>"
-      suggested_payload: { ... }
-      parameterization_note: "<if any>"
-      warnings: []
-      parallel: false            # true → can run concurrently with others in the same parallel_group
-      parallel_group: null       # string identifier — all same-group entries dispatch simultaneously
-    - need: "<need description>"
-      status: "gap_certified"
-      certificate_id: "<gap cert ID>"
-      certificate_path: "<path>"
-      spawn_recommendation: "<from certificate>"
+deploy:                          # the key MAS reads; one entry per capability need
+  - need: "<need description>"
+    status: "ready"            # or "gap_certified" | "probation_risk"
+    agent: "<agent_id>"
+    task_description: "<task for Master to assign>"
+    payload: { ... }           # suggested parameters for the handoff
+    note: "<parameterization note, if any>"
+    warnings: []
+    parallel: false            # true → can run concurrently with others in the same parallel_group
+    parallel_group: null       # string identifier — all same-group entries dispatch simultaneously
+  - need: "<need description>"
+    status: "gap_certified"
+    certificate_id: "<gap cert ID>"
+    certificate_path: "<path>"
+    spawn_recommendation: "<from certificate>"
+project_id: "<project_id>"
 gap_certificates_issued: <int>
 deployment_recommendations_issued: <int>
 ```

@@ -7,6 +7,10 @@ Keeps orchestration robust when the model emits shorthand IDs such as
 
 from __future__ import annotations
 
+import re
+
+from core.paths import repo_root
+
 
 # Canonical MAS agent IDs.
 _ALIASES: dict[str, str] = {
@@ -101,7 +105,15 @@ def normalize_agent_id(agent_id: str | None) -> str | None:
     if agent_id is None:
         return None
     cleaned = _clean(agent_id)
-    return _ALIASES.get(cleaned, cleaned)
+    if cleaned in _ALIASES or "-" not in cleaned:
+        return _ALIASES.get(cleaned, cleaned)
+    # A hyphenated spelling of an agent that exists; any other name stays as typed.
+    name = cleaned.replace("-", "_")
+    if name in _ALIASES:
+        return _ALIASES[name]
+    known = (re.fullmatch(r"\w+", name)
+             and (name in _ALIASES.values() or (repo_root() / "agents" / f"{name}.md").is_file()))
+    return name if known else cleaned
 
 
 def is_consultant_panel_alias(value: str | None) -> bool:

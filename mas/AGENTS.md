@@ -129,6 +129,7 @@ mas tokens proj-YYYYMMDD-NNN-my-project
 # 4. Maintenance
 mas db rebuild-fts
 mas db migrate-postgres
+mas model-catalogs --update              # refresh dates and versions; --update NAME --reviewed after a manual check
 ```
 
 ---
@@ -420,6 +421,9 @@ a fingerprint of `mas/core/**/*.py` at start and refuses every tool, naming the
 changed files and 'Restart mas-server', when the core on disk differs from what
 it loaded; restart `mas-server` after any engine change, and develop engine
 changes in a worktree, not the tree that serves live projects.
+
+`mas doctor` and `mas_surface_check` compare each surface and tier with the models
+its client lists. `MAS_SURFACE_CHECK=off` removes the lines from `mas doctor`.
 
 ### Dispatch guard and standing rules (prop-001, prop-012)
 

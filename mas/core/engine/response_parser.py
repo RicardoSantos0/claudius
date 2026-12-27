@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from typing import Any
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +129,7 @@ class ResponseParser:
         parallel_agents   = self._extract_parallel_agents(wire)
         consult_trigger   = wire.get("consultation_trigger")
         knowledge_request = self._extract_knowledge_request(raw_text)
-        deployment_plan   = self._extract_deployment_plan(wire)
+        deployment_plan   = self._extract_deployment_plan(wire, errors)
         skill_request     = self._extract_skill_request(wire)
         skills_used       = self._extract_skills_used(wire)
 
@@ -244,12 +245,21 @@ class ResponseParser:
             return []
         return [str(a) for a in raw if a]
 
-    def _extract_deployment_plan(self, wire: dict) -> list[dict]:
-        """Extract the HR deploy array from the wire block."""
-        raw = wire.get("deploy", [])
-        if not isinstance(raw, list):
-            return []
-        return [entry for entry in raw if isinstance(entry, dict)]
+    def _extract_deployment_plan(self, wire: dict, errors: list[str]) -> list[dict]:
+        """Extract the HR deploy array from the wire block.
+
+        `deployment_plan`, a list or a mapping with `entries`, is read like `deploy`.
+        """
+        def entries(raw: Any) -> list[dict]:
+            if isinstance(raw, dict):
+                raw = raw.get("entries")
+            return [e for e in raw if isinstance(e, dict)] if isinstance(raw, list) else []
+
+        used = entries(wire.get("deploy"))
+        other = entries(wire.get("deployment_plan"))
+        if used and other and used != other:
+            errors.append("deploy_and_deployment_plan_differ: deploy is used")
+        return used or other
 
     def _extract_skill_request(self, wire: dict) -> dict | None:
         """Extract and normalize skill_request/sk_req."""

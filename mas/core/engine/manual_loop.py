@@ -490,6 +490,13 @@ def apply_ingest(
             )
         large_note = note.strip()
     warnings: list[str] = []
+    unreadable = None
+    if phase == "intake":
+        from core.engine.intake_checker import spec_error
+
+        unreadable = spec_error(sm.project_dir)
+        if unreadable:
+            warnings.append(unreadable)
     # prop-015: a reliability round leaves its verdict on the handoff record.
     verdict_fields: dict = {}
     if acting == "reliability_engineer":
@@ -543,7 +550,7 @@ def apply_ingest(
                 detail = violation.get("detail") or violation.get("missing") or ""
                 details.append(f"{label}: {detail}".rstrip(": "))
             raise RuntimeError(
-                "phase transition blocked: " + "; ".join(details)
+                "phase transition blocked: " + "; ".join(details + [unreadable] * bool(unreadable))
             )
 
     # Record the agent's work as a governed handoff (master -> acting) and accept it.
@@ -735,6 +742,13 @@ def apply_ingest(
                 sm.append(
                     "master_orchestrator", "artifacts", "documents", artifact
                 )
+
+            if acting == "hr_agent" and parsed.deployment_plan:
+                from core.engine.orchestration_loop import store_deployment_plan
+
+                written = store_deployment_plan(sm, parsed.deployment_plan)
+                if not written:
+                    warnings.append(f"the deployment plan was not recorded: {written.reason}")
 
             for skill in parsed.skills_used or []:
                 try:

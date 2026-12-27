@@ -31,11 +31,12 @@ Usage as CLI:
     uv run python core/intake_checker.py write-spec --project-id proj-001 --spec-json '{...}'
 """
 
+import re
 import sys
 import json
 import argparse
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -154,6 +155,8 @@ def _records(spec: dict, name: str, mode: str) -> bool:
     return any(_answers(name, value) for value in values)
 
 
+# The `note` of the stub that the loop writes for a declared artifact.
+_STUB_NOTE = "Auto-materialized by orchestration loop from art declaration."
 # Blocks of intake/clarified_spec.yaml that the gate reads beside its top level.
 _SPEC_BLOCKS = ("specification", "clarified_specification")
 # What MAS itself writes to that file, or to a recorded specification, beside the fields:
@@ -200,6 +203,159 @@ def unread_entries(mode: str, definition: dict, document: dict | None) -> dict[s
     return {place: names for place, names in found.items() if names}
 
 
+def _mas_shaped(key: str, value: Any, definition: dict, project_id: str) -> bool:
+    """Whether MAS could have written this value under one of its keys.
+
+    The keys an agent fills with prose (assumptions, brief_summary and the like) are
+    absent: nothing tells their text from a person's.
+    """
+    text = value.strip() if isinstance(value, str) else ""
+    if key in ("quality_score", "specification_quality_score", "qa_rounds_completed"):
+        return text.replace(".", "", 1).isdigit() or (
+            isinstance(value, (int, float)) and not isinstance(value, bool))
+    if key == "ready_for_handoff":
+        return isinstance(value, bool)
+    if key == "unresolved":
+        known = {*REQUIRED_FIELDS, *RECOMMENDED_FIELDS, *ARTIFACT_FIELDS}
+        return isinstance(value, list) and all(str(item) in known for item in value)
+    if key == "created_at":
+        if isinstance(value, date):
+            return True
+        try:
+            datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        return True
+    if key in ("created_by", "generated_by"):
+        return bool(re.fullmatch(r"[a-z0-9_]+", text))
+    if key == "request_id":
+        return bool(re.fullmatch(r"req-[\w-]+", text))
+    if key == "project_id":
+        return text == project_id
+    if key == "phase":
+        return text == "intake"
+    if key == "note":
+        return text == _STUB_NOTE
+    if key == "exit_artifact":
+        return bool(re.fullmatch(r"\S+", text))
+    recorded = definition.get("clarified_specification")
+    if key == "summary":  # the phase document and the reply record copy a recorded text
+        return value == (recorded.get("summary") if isinstance(recorded, dict) else recorded)
+    if key == "original_brief":  # copied from the state, or the path of the brief
+        return value == definition.get(key) or bool(re.fullmatch(r"\S+[./\\]\S+", text))
+    return value == definition.get(key)  # acceptance_criteria
+
+
+_SHAPED_KEYS = {
+    "quality_score", "specification_quality_score", "qa_rounds_completed", "ready_for_handoff",
+    "unresolved", "created_at", "created_by", "generated_by", "request_id", "project_id",
+    "phase", "note", "exit_artifact", "summary", "original_brief", "acceptance_criteria",
+}
+
+
+def _repeated_keys(path: Path) -> list[tuple[str, str, Any, str]]:
+    """(dotted name, key, dropped value, lines) for each key written twice with something
+    else: YAML keeps the last and says nothing. [] when the file cannot be read."""
+    try:
+        loader = yaml.SafeLoader(path.read_text(encoding="utf-8"))
+        repeats, seen = [], set()
+
+        def walk(node, prefix: str) -> None:
+            if id(node) in seen:  # an alias
+                return
+            seen.add(id(node))
+            if isinstance(node, yaml.SequenceNode):
+                for item in node.value:
+                    walk(item, prefix)
+            if not isinstance(node, yaml.MappingNode):
+                return
+            written: dict = {}
+            for key, value in node.value:
+                if isinstance(key, yaml.ScalarNode) and key.tag != "tag:yaml.org,2002:merge":
+                    written.setdefault((key.tag, key.value), []).append((key, value))
+                walk(value, f"{prefix}{key.value}." if isinstance(key, yaml.ScalarNode)
+                     else prefix)
+            for pairs in written.values():
+                *earlier, (last_key, last) = pairs
+                repeats.extend((prefix, key, value, last_key, last) for key, value in earlier)
+
+        walk(loader.get_single_node(), "")
+        found = []
+        # Constructed after the walk: a merge key rewrites its node while being built.
+        for prefix, key, value, last_key, last in repeats:
+            old = loader.construct_object(value, deep=True)
+            if _stated(old) and old != loader.construct_object(last, deep=True):
+                found.append((f"{prefix}{key.value}", key.value, old,
+                              f"{key.start_mark.line + 1}, {last_key.start_mark.line + 1}"))
+        return found
+    except Exception:  # read_clarified_spec reports what cannot be parsed
+        return []
+
+
+def intake_warnings(project_dir: Path, definition: dict, document: dict | None,
+                    project_id: str) -> tuple[list[str], list[str]]:
+    """What a person may have written that no other check names.
+
+    Returns (warnings, lost). A warning concerns a key MAS writes itself and never stops
+    a run (d-008). `lost` names each other key written twice, whose first value nobody
+    reads: the gate's unread entries.
+    """
+    warnings: list[str] = []
+    lost: list[str] = []
+    document = document or {}
+    recorded = definition.get("clarified_specification")
+    blocks = [("intake/clarified_spec.yaml", "", document)]
+    blocks += [("intake/clarified_spec.yaml", f"{name}.", document.get(name))
+               for name in _SPEC_BLOCKS]
+    blocks.append(("project_definition", "clarified_specification.", recorded))
+    for place, prefix, block in blocks:
+        if not isinstance(block, dict):
+            continue
+        for key, value in block.items():
+            # A recorded summary has replaced the text it was copied from.
+            if (key not in _SHAPED_KEYS or not _stated(value)
+                    or (key == "summary" and place == "project_definition")):
+                continue
+            if not _mas_shaped(key, value, definition, project_id):
+                warnings.append(f"{place}: {prefix}{key} holds text that the intake gate does "
+                                "not read, under a key that MAS writes itself")
+    for name, key, old, lines in _repeated_keys(project_dir / "intake" / "clarified_spec.yaml"):
+        entry = f"{name} written twice (lines {lines})"
+        if key not in _MAS_KEYS:
+            lost.append(entry)
+        elif key not in _SHAPED_KEYS or not _mas_shaped(key, old, definition, project_id):
+            warnings.append(f"intake/clarified_spec.yaml: {entry}; only the last is read")
+    return warnings, lost
+
+
+def spec_error(project_dir: Path) -> str | None:
+    """Why intake/clarified_spec.yaml cannot be read, naming file and line; else None."""
+    try:
+        read_clarified_spec(project_dir)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def close_findings(shared_state: dict, project_dir: Path) -> list:
+    """The intake findings of a close: the gate's, and a spec file that cannot be read."""
+    from core.engine.close_preflight import Finding
+    from core.engine.lifecycle_guard import intake_close_findings
+
+    error = spec_error(project_dir)
+    if error is None:
+        return intake_close_findings(shared_state, project_dir)
+
+    def unreadable(blocking: bool):
+        return Finding("intake_spec_unreadable", error, "Correct the file, then close again",
+                       blocking)
+
+    try:
+        return [unreadable(False), *intake_close_findings(shared_state, project_dir)]
+    except ValueError:  # an impossible value stops the gate itself
+        return [unreadable(True)]
+
+
 # Where a reply's wire block may carry the fields, itself included, however nested.
 _REPLY_BLOCKS = ("payload", "project_definition", "specification", "clarified_specification")
 
@@ -237,7 +393,37 @@ def read_clarified_spec(project_dir: Path) -> dict | None:
         mark = getattr(exc, "problem_mark", None)
         text = str(exc) if isinstance(exc, (OSError, ValueError, yaml.YAMLError)) else repr(exc)
         cause = f"line {mark.line + 1}: {exc.problem}" if mark else " ".join(text.split())
+        line = None if mark else _bad_line(path, exc)
+        if line:
+            cause = f"line {line}: {cause}"
         raise ValueError(f"{path} cannot be read: {cause}") from exc
+
+
+def _bad_line(path: Path, exc: Exception) -> int | None:
+    """The line of a fault that carries no mark: a byte that is no UTF-8, or a value
+    that cannot be built, such as an impossible date."""
+    if isinstance(exc, UnicodeDecodeError):
+        return exc.object[:exc.start].count(b"\n") + 1
+    try:
+        loader = yaml.SafeLoader(path.read_text(encoding="utf-8"))
+        nodes, seen = [loader.get_single_node()], set()
+        while nodes:
+            node = nodes.pop(0)
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, yaml.MappingNode):
+                nodes += [part for pair in node.value for part in pair]
+            elif isinstance(node, yaml.SequenceNode):
+                nodes += node.value
+            elif isinstance(node, yaml.ScalarNode):
+                try:
+                    loader.construct_object(node)
+                except Exception:
+                    return node.start_mark.line + 1
+    except Exception:
+        pass
+    return None
 
 
 def missing_intake_fields(mode: str, shared_state: dict, project_dir: Path) -> list[str]:

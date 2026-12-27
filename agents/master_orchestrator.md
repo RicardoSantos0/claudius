@@ -514,17 +514,23 @@ When invoked directly through Claude Code rather than live `mas run`, do manual 
 
 **Pattern for each delegation:**
 1. Run `mas prompt <project_id> <agent_id> --surface claude --json`.
-2. Read `prompt`, `routing.model`, `dispatch.dispatch_id`, and
-   `routing.candidates` from the envelope.
-3. Spawn with the selected model:
-   `Agent(subagent_type="<agent_id>", prompt=<prompt>, model=<routing.model>)`.
-4. Each role's tier comes from `llm.agent_overrides`, so always pass
-   `routing.model`; agent files inherit and would otherwise run on the session
-   model. Claude reasoning-tier roles use `opus`. If the newest Opus is not
-   available on the active plan, regenerate with `--exclude-model <that exact
-   version>` so MAS selects an earlier one. Report the exact version that ran as
-   `--reported-model`, never the family name. Runtime fallback is allowed only
-   for unavailability or refusal, and Fable runs only when it is asked for explicitly.
+2. Read `prompt`, `routing.model`, `enforcement.agent_tool_model`,
+   `dispatch.dispatch_id`, and `routing.candidates` from the envelope.
+3. Spawn with the model the Agent tool can take:
+   `Agent(subagent_type="<agent_id>", prompt=<prompt>, model=<enforcement.agent_tool_model>)`.
+   The tool accepts only `sonnet`, `opus`, `haiku` and `fable`. When
+   `agent_tool_model` is null the route is an exact id, such as a previous version:
+   do not pass it to the tool. Follow `enforcement.instruction` instead: run the
+   prompt with `claude --model <routing.model>`, or start the session with
+   `CLAUDE_CODE_SUBAGENT_MODEL=<routing.model>` and omit `model`.
+4. Each role's tier comes from `llm.agent_overrides`, so always apply the route;
+   agent files inherit and would otherwise run on the session model. Claude
+   reasoning-tier roles use `opus`. If the newest Opus is not available on the
+   active plan, regenerate with `--exclude-model <that exact version>` so MAS
+   selects an earlier one, which is an exact id and runs as step 3 describes.
+   Report the exact version that ran as `--reported-model`, never the family name.
+   Runtime fallback is allowed only for unavailability or refusal, and Fable runs
+   only when it is asked for explicitly.
 5. Apply the wire response through `mas ingest` with `--dispatch-id`,
    `--reported-provider`, `--reported-model`, and `--verification-source`.
    Do not mutate state directly in place of ingestion.
@@ -557,7 +563,7 @@ only provider-reported model identity is verification.
 # Get the prompt
 mas prompt proj-YYYYMMDD-NNN-mas-self-audit inquirer_agent --surface claude --json
 ```
-Then: `Agent(subagent_type="inquirer_agent", prompt=<envelope.prompt>, model=<envelope.routing.model>)`
+Then: `Agent(subagent_type="inquirer_agent", prompt=<envelope.prompt>, model=<envelope.enforcement.agent_tool_model>)`
 
 The sub-agent's response will contain a wire block. Apply it through the shared
 manual harness:

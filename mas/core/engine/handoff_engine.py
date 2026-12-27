@@ -29,6 +29,7 @@ from typing import Optional
 
 import yaml
 
+from core.engine.agent_ids import normalize_agent_id
 from core.paths import mas_root
 from core.engine.shared_state_manager import SharedStateManager
 from core.engine.audit_logger import get_logger
@@ -181,6 +182,11 @@ def _one_commit(method):
     return wrapper
 
 
+def _same_agent(one: Optional[str], other: Optional[str]) -> bool:
+    """Whether two names mean one agent: a handoff may be stored under an alias."""
+    return normalize_agent_id(one) == normalize_agent_id(other)
+
+
 class HandoffEngine:
     """
     Manages formal agent-to-agent handoffs.
@@ -230,6 +236,7 @@ class HandoffEngine:
         `answers_handoff` names the pending handoff this record answers (prop-002).
         Returns the handoff dict.
         """
+        to_agent = normalize_agent_id(to_agent) or to_agent
         default_status = (
             "task:complete" if to_agent == "master_orchestrator" else "task:delegated"
         )
@@ -621,7 +628,7 @@ class HandoffEngine:
                 raise ValueError(f"handoff {explicit} not found")
             if not self._is_pending(sm, explicit):
                 raise ValueError(f"handoff {explicit} is not pending")
-            if handoff.get("to_agent") != agent_id:
+            if not _same_agent(handoff.get("to_agent"), agent_id):
                 raise ValueError(
                     f"handoff {explicit} is addressed to {handoff.get('to_agent')}, "
                     f"not {agent_id}"
@@ -660,7 +667,7 @@ class HandoffEngine:
             if acc == "pending":
                 pending.append(self.expand(h))
         if to_agent:
-            pending = [h for h in pending if h.get("to_agent") == to_agent]
+            pending = [h for h in pending if _same_agent(h.get("to_agent"), to_agent)]
         return pending
 
     def get_all(self, sm: SharedStateManager) -> list[dict]:

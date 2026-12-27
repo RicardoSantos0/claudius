@@ -1023,8 +1023,10 @@ class OrchestrationLoop:
 
         A file that cannot be read stops the run, and so does an entry that the gate
         cannot read while fields are missing: either may hold a person's answer.
+        Text under a key that MAS writes itself is only warned about.
         """
         from core.engine.intake_checker import (
+            intake_warnings,
             missing_intake_fields,
             read_clarified_spec,
             unread_entries,
@@ -1046,7 +1048,21 @@ class OrchestrationLoop:
         mode = state.get("workflow", {}).get("mode", "standard")
         shared = sm.load()
         missing = missing_intake_fields(mode, shared, sm.project_dir)
-        unread = missing and unread_entries(mode, shared.get("project_definition") or {}, document)
+        definition = shared.get("project_definition") or {}
+        warnings, lost = intake_warnings(sm.project_dir, definition, document,
+                                         self.config.project_id)
+        unread = unread_entries(mode, definition, document) if missing else {}
+        if missing and lost:
+            unread.setdefault("intake/clarified_spec.yaml", []).extend(lost)
+        elif lost:
+            warnings += [f"intake/clarified_spec.yaml: {entry}; only the last is read"
+                         for entry in lost]
+        # This runs before the call, for the prompt and for the reply: say each thing once.
+        said = self.__dict__.setdefault("_intake_said", set())
+        for line in warnings:
+            if line not in said:
+                said.add(line)
+                print(f"  [intake_warn] {line}")
         if unread:
             named = "; ".join(f"{place}: {', '.join(names)}" for place, names in unread.items())
             raise _EscalationRequired(
@@ -1221,15 +1237,13 @@ class OrchestrationLoop:
         if agent_id == "hr_agent" and parsed.deployment_plan:
             self._pending_deployment_plan = parsed.deployment_plan
             try:
-                sm.write("hr_agent", "capability", "deployment_plan",
-                         parsed.deployment_plan)
-            except Exception:
-                # deployment_plan may not yet be a registered field — store in reuse_candidates
-                try:
-                    sm.write("hr_agent", "capability", "reuse_candidates",
-                             parsed.deployment_plan)
-                except Exception as exc:
-                    logger.debug("orchestration loop step failed (non-blocking): %s", exc)
+                written = store_deployment_plan(sm, parsed.deployment_plan)
+                problem = None if written else written.reason
+            except Exception as exc:
+                problem = exc
+            if problem:
+                print("  [deploy_warn] the deployment plan was not recorded, "
+                      f"so the master will not see it: {problem}")
             ready = [e for e in parsed.deployment_plan if e.get("status") == "ready"]
             gaps  = [e for e in parsed.deployment_plan if e.get("status") == "gap_certified"]
             print(f"  [deploy_plan] {len(ready)} ready, {len(gaps)} gap_certified")
@@ -1903,12 +1917,6 @@ class OrchestrationLoop:
             sections.extend(self._pending_skill_sections.pop(key, []))
         if sections:
             ctx["injected_grounded_context"] = compose_grounded_context(sections)
-        if self._pending_deployment_plan:
-            # Surface HR's deployment plan so master reads and routes from it
-            ctx["injected_hr_deployment_plan"] = yaml.dump(
-                self._pending_deployment_plan, default_flow_style=False
-            )
-            # Keep the plan in memory until master has processed all entries
         return ctx or None
 
     def _build_handoff_payload(self, parsed: "ParsedResponse",
@@ -1927,10 +1935,11 @@ class OrchestrationLoop:
         # target_agent overrides parsed.next_agent (used in parallel dispatch).
         agent_lookup = target_agent or parsed.next_agent
         if self._pending_deployment_plan and agent_lookup:
+            from core.engine.prompt_assembler import plan_agent
+
             target = normalize_agent_id(agent_lookup) or agent_lookup
             for entry in self._pending_deployment_plan:
-                if (normalize_agent_id(entry.get("agent", "")) == target
-                        and entry.get("status") == "ready"):
+                if plan_agent(entry) == target and entry.get("status") == "ready":
                     if entry.get("payload"):
                         payload["hr_suggested_params"] = entry["payload"]
                     if entry.get("note"):
@@ -1942,13 +1951,12 @@ class OrchestrationLoop:
             self, next_agent_id: str, reasoning: str,
             sm: Any, now: str) -> None:
         """Log a governance override if master delegates to an agent not in the deployment plan."""
+        from core.engine.prompt_assembler import plan_agent
+
         if not self._pending_deployment_plan:
             return
-        ready_agents = {
-            normalize_agent_id(e.get("agent", "")) or e.get("agent", "")
-            for e in self._pending_deployment_plan
-            if e.get("status") == "ready"
-        }
+        ready_agents = {plan_agent(e) for e in self._pending_deployment_plan
+                        if e.get("status") == "ready"} - {None}
         if next_agent_id not in ready_agents:
             print(f"  [deploy_override] {next_agent_id} not in HR plan "
                   f"(plan agents: {sorted(ready_agents)})")
@@ -1969,24 +1977,27 @@ class OrchestrationLoop:
     def _consume_deployment_plan_entry(self, agent_id: str) -> None:
         """Remove the consumed entry from the pending deployment plan.
         When all ready entries are consumed, clear the plan."""
-        if not self._pending_deployment_plan:
-            return
+        from core.engine.prompt_assembler import plan_agent
+
         target = normalize_agent_id(agent_id) or agent_id
-        self._pending_deployment_plan = [
-            e for e in self._pending_deployment_plan
-            if not (
-                (normalize_agent_id(e.get("agent", "")) or e.get("agent", "")) == target
-                and e.get("status") == "ready"
-            )
-        ]
-        remaining_ready = [e for e in self._pending_deployment_plan if e.get("status") == "ready"]
-        if not remaining_ready:
-            # All ready entries dispatched; clear the plan
-            self._pending_deployment_plan = []
+        left = [e for e in self._pending_deployment_plan
+                if not (plan_agent(e) == target and e.get("status") == "ready")]
+        self._pending_deployment_plan = (
+            left if any(e.get("status") == "ready" for e in left) else [])
 
     def _print_step(self, step: int, agent_id: str, phase: str) -> None:
         ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
         print(f"[step {step:>3}] {ts}  {agent_id:<30} phase={phase}")
+
+
+def store_deployment_plan(sm, plan: list[dict]):
+    """Record HR's deployment plan, for `mas run` and `mas ingest` alike.
+
+    `planned_at` lets a later prompt list the handoffs sent since.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    return sm.write("hr_agent", "capability", "deployment_plan",
+                    [{**entry, "planned_at": now} for entry in plan])
 
 
 # ---------------------------------------------------------------------------

@@ -40,6 +40,12 @@ SKILL_DELIVERY_INLINE = "inline"
 # takes the latest pending handoff addressed to the agent as the task.
 SERVED_HANDOFF_KEY = "served_handoff_id"
 
+# Stands in the state projection for the served task, which the prompt states once.
+TASK_ABOVE = "(stated above under Your Task)"
+_PLAN_KEY = "injected_hr_deployment_plan"
+# How many handoffs per agent the plan section lists (d-010).
+PLAN_HANDOFFS_PER_AGENT = 5
+
 # Events that only say the machinery ran. They are never injected as memory.
 HOUSEKEEPING_EVENTS = frozenset({
     "output_lint", "handoff_accepted", "prompt_estimated", "dispatch_receipt",
@@ -329,6 +335,126 @@ DELIVERY_PROJECTION = [
     "project_definition.scope",
     "project_definition.acceptance_criteria",
 ]
+
+
+def _lines(value: Any) -> str:
+    return str(value or "").replace("\r\n", "\n").strip()
+
+
+def _served_task(state: dict, agent_id: str, extra_context: dict) -> tuple[str, set[str]]:
+    """The section stating the task this dispatch serves, and the texts it states.
+
+    The pending handoff named by SERVED_HANDOFF_KEY, or else the one whose text the
+    orchestration loop passed as `pending_task`. A dispatch with neither gets ("", set()).
+    """
+    from core.engine import readers
+    from core.engine.handoff_engine import HandoffEngine
+
+    wanted = extra_context.get(SERVED_HANDOFF_KEY)
+    pending_task = _lines(extra_context.get("pending_task"))
+    history = (state.get("workflow") or {}).get("handoff_history") or []
+    live = [h for h in (HandoffEngine.expand(r) for r in reversed(history))
+            if readers._handoff_status(h) == "pending"]
+    def texts(h: dict) -> tuple:
+        return h.get("task_description"), (h.get("payload") or {}).get("summary")
+
+    handoff = next((h for h in live if wanted and h.get("handoff_id") == wanted), None)
+    if handoff is None and pending_task:
+        # The loop's text is the task and the summary of the agent's latest pending handoff.
+        handoff = next((
+            h for h in live
+            if normalize_agent_id(h.get("to_agent")) == agent_id
+            and _lines("\n".join(str(t) for t in texts(h) if t)) == pending_task), None)
+    if handoff is None:
+        if not pending_task:
+            return "", set()
+        return f"## Your Task\n{pending_task}", {pending_task}
+
+    task, summary = map(_lines, texts(handoff))
+    body = task
+    flat_task, flat_summary = " ".join(task.split()), " ".join(summary.split())
+    if flat_task in flat_summary:
+        body = summary or task
+    elif flat_summary not in flat_task:
+        body = f"{task}\n\nSummary from the handoff payload:\n{summary}"
+    if not body:
+        return "", set()
+    head = f"Handoff {handoff.get('handoff_id')} from {handoff.get('from_agent')}:"
+    return f"## Your Task\n{head}\n\n{body}", {t for t in (task, summary) if t}
+
+
+# The keys of a handoff record that hold its task or summary.
+_TASK_KEYS = ("task_description", "task", "summary", "sum", "s")
+
+
+def _elide(value: Any, texts: set[str], key: str = "") -> Any:
+    """A copy of value with each task or summary equal to one of texts replaced by TASK_ABOVE."""
+    if isinstance(value, dict):
+        return {k: _elide(v, texts, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_elide(v, texts) for v in value]
+    if key in _TASK_KEYS and isinstance(value, str) and _lines(value) in texts:
+        return TASK_ABOVE
+    return value
+
+
+def plan_agent(entry: dict) -> str | None:
+    """The agent a plan entry names; None when it names none that is text."""
+    name = entry.get("agent") or entry.get("recommended_agent")
+    return normalize_agent_id(name) if isinstance(name, str) else None
+
+
+def _deployment_plan_section(state: dict) -> str:
+    """HR's stored plan, whole, and the newest handoffs since then to each agent it names.
+
+    Nothing is inferred: the master judges which entries are done (d-009).
+    """
+    from core.engine import readers
+    from core.engine.handoff_engine import HandoffEngine
+
+    plan = (state.get("capability") or {}).get("deployment_plan")
+    if not plan:
+        return ""
+    agents, since = set(), ""
+    if isinstance(plan, list):
+        entries = [e for e in plan if isinstance(e, dict)]
+        agents = {plan_agent(e) for e in entries} - {None}
+        since = max((str(e.get("planned_at") or "") for e in entries), default="")
+        plan = [{k: v for k, v in e.items() if k != "planned_at"} if isinstance(e, dict) else e
+                for e in plan]
+    # A record of an ingested reply is not a handoff the master sent.
+    history = (state.get("workflow") or {}).get("handoff_history") or []
+    sent = [
+        h for h in map(HandoffEngine.expand, history)
+        if h.get("from_agent") == "master_orchestrator" and not h.get("answers_handoff")
+        and "dispatch_verification" not in (h.get("payload") or {})
+    ]
+    if not since:  # stored by 0.5.1: list from the last request to HR
+        since = max((str(h.get("timestamp") or "") for h in sent
+                     if normalize_agent_id(h.get("to_agent")) == "hr_agent"), default="")
+    per_agent: dict = {}
+    for h in sent:
+        agent = normalize_agent_id(h.get("to_agent"))
+        if agent in agents and str(h.get("timestamp") or "") >= since:
+            per_agent.setdefault(agent, []).append(h)
+    listed = {id(h) for theirs in per_agent.values() for h in theirs[-PLAN_HANDOFFS_PER_AGENT:]}
+    lines = [
+        f"- {h.get('handoff_id')} to {h.get('to_agent')} ({readers._handoff_status(h)}): "
+        f"{_lines(h.get('task_description')).partition(chr(10))[0][:100]}"
+        for h in sent if id(h) in listed
+    ]
+    # The limit covers every record, so the command reaches the oldest one.
+    project = (state.get("core_identity") or {}).get("project_id")
+    lines += [
+        f"- {len(theirs) - PLAN_HANDOFFS_PER_AGENT} earlier to {agent} not listed: "
+        f"`mas events {project} --action-type handoff_created --limit {len(history)}`"
+        for agent, theirs in per_agent.items() if len(theirs) > PLAN_HANDOFFS_PER_AGENT
+    ]
+    text = yaml.dump(plan, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    if lines:
+        text += ("\nHandoffs sent since the plan, to help judge which entries are done. "
+                 "An entry without its own handoff, listed or not, is still open.\n" + "\n".join(lines))
+    return text
 
 
 def _projection_paths(agent_id: str) -> list[str]:
@@ -1228,12 +1354,15 @@ class PromptAssembler:
         prompt: str,
         template: str,
         context: dict[str, str],
+        served: str = "",
     ) -> str:
         """
         Backward-compatible context injection.
         If templates don't define injected placeholders, append key context blocks.
         """
-        sections: list[str] = []
+        # The served task leads. It is appended after the placeholders are filled, so
+        # nothing another agent wrote in it can fill one.
+        sections: list[str] = [served] if served else []
 
         if "{injected_project_id}" not in template or "{injected_current_phase}" not in template:
             sections.append(
@@ -1255,6 +1384,7 @@ class PromptAssembler:
                 sections.append(wire)
 
         optional_keys = (
+            _PLAN_KEY,
             UNIT_RULINGS_KEY,
             "injected_consultation_question",
             "injected_consultation_context",
@@ -1270,7 +1400,7 @@ class PromptAssembler:
             val = (context.get(key) or "").strip()
             if not val:
                 continue
-            label = key.replace("injected_", "").replace("_", " ").title()
+            label = key.replace("injected_", "").replace("_", " ").title().replace("Hr ", "HR ")
             sections.append(f"## {label}\n{val}")
 
         if not sections:
@@ -1305,6 +1435,16 @@ class PromptAssembler:
             stable_prefix = f"{stable_prefix}\n\n{rules_block}"
         projected = _project_state(state, canonical_agent_id)
         compact = _compact_projection(projected)
+        served, served_texts = _served_task(state, canonical_agent_id, extra_context or {})
+        if served_texts and "workflow" in compact:
+            compact["workflow"] = _elide(compact["workflow"], served_texts)
+        # The master reads HR's plan in its own section.
+        plan_section = ""
+        if canonical_agent_id == "master_orchestrator":
+            plan_section = _deployment_plan_section(state)
+            if isinstance(compact.get("capability"), dict):
+                compact["capability"] = {k: v for k, v in compact["capability"].items()
+                                         if k != "deployment_plan"}
 
         # Compress large state projections to stay within token budget
         state_yaml = yaml.dump(compact, default_flow_style=False,
@@ -1343,6 +1483,9 @@ class PromptAssembler:
             "injected_shared_state": state_yaml,
             "injected_wire_instruction": _WIRE_INSTRUCTION,
         }
+
+        if plan_section:
+            context[_PLAN_KEY] = plan_section
 
         # Add section-specific convenience keys
         if "workflow" in compact:
@@ -1449,7 +1592,9 @@ class PromptAssembler:
         self._index_rules(project_id)
         sqlite_ctx = (
             self._memory_context(state, canonical_agent_id, extra_context or {})
-            or self._sqlite_context(project_id, query=memory_query)
+            or self._sqlite_context(
+                project_id, query=memory_query,
+                **({"served_texts": served_texts} if served_texts else {}))
         )
         if sqlite_ctx:
             context["injected_recent_events"] = sqlite_ctx
@@ -1459,7 +1604,7 @@ class PromptAssembler:
             context.update({
                 key: value for key, value in extra_context.items()
                 if key not in (SKILL_DELIVERY_KEY, SKILL_REQUEST_KEY, DISPATCH_KIND_KEY,
-                               SKILL_REQUESTS_LEFT_KEY, SERVED_HANDOFF_KEY)
+                               SKILL_REQUESTS_LEFT_KEY, SERVED_HANDOFF_KEY, "pending_task")
             })
             if "injected_grounded_context" in extra_context:
                 context["injected_grounded_context"] = readable_grounded
@@ -1467,7 +1612,7 @@ class PromptAssembler:
         prompt = _fill_placeholders(template, context)
         if rules_block:
             prompt = f"{prompt.rstrip()}\n\n{rules_block}\n"
-        prompt = self._append_missing_context_sections(prompt, template, context)
+        prompt = self._append_missing_context_sections(prompt, template, context, served)
         if ("{injected_authorized_skills}" not in template and
                 "{injected_authorized_skill_names}" not in template):
             prompt = f"{prompt.rstrip()}\n\n{skill_access_block}"
@@ -1488,6 +1633,7 @@ class PromptAssembler:
         runtime_text = "\n".join(
             part
             for part in (
+                served,
                 context.get("injected_project_id", ""),
                 context.get("injected_current_phase", ""),
                 context.get("injected_wire_instruction", ""),
@@ -1570,7 +1716,7 @@ class PromptAssembler:
             serving = next((
                 h for h in reversed(history)
                 if ((h.get("handoff_id") or h.get("id")) == wanted if wanted else
-                    (h.get("to_agent") or h.get("to")) == agent_id
+                    normalize_agent_id(h.get("to_agent") or h.get("to")) == agent_id
                     and readers._handoff_status(h) == "pending")), {})
             project_id = state.get("core_identity", {}).get("project_id", "")
             shown = str(extra_context.get(UNIT_RULINGS_KEY) or "")
@@ -1658,6 +1804,7 @@ class PromptAssembler:
         query: str = "",
         *,
         phase: str | None = None,
+        served_texts: set[str] | None = None,
     ) -> str:
         """
         Query relevant agent events from SQLite for prompt injection.
@@ -1685,10 +1832,16 @@ class PromptAssembler:
                 else []
             )
             recent = query_project_history(project_id, limit=5)
-            events = self._dedupe_memory_events([*local, *recent])
+
+            def unserved(rows: list[dict]) -> list[dict]:
+                # A handoff_created event's intent is its task text.
+                return [e for e in rows
+                        if _lines(e.get("intent")) not in (served_texts or ())]
+
+            events = self._dedupe_memory_events(unserved([*local, *recent]))
             if len(events) < 2 and query:
                 cross = semantic_search(query, project_id=None, limit=8)
-                other = [e for e in cross if e.get("project_id") != project_id]
+                other = unserved([e for e in cross if e.get("project_id") != project_id])
                 events.extend(
                     self._dedupe_memory_events(other, cross_project=True)
                 )

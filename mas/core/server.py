@@ -412,13 +412,15 @@ def mas_next_agent(project_id: str) -> str:
 
 @mcp.tool()
 def mas_prompt(
-    project_id: str, agent_id: str = "", unit: str = "", mentions: list[str] | None = None
+    project_id: str, agent_id: str = "", unit: str = "", mentions: list[str] | None = None,
+    handoff_id: str = "",
 ) -> str:
     """Assemble the next agent prompt (or a specific agent's) for manual/MCP execution.
 
     unit: the delivery unit being worked on; the prompt then lists every recorded decision
     naming the unit, one of its aliases or an id in mentions. A project with units warns,
-    in a leading [warn] line, when a delivery agent gets no unit. mentions needs unit."""
+    in a leading [warn] line, when a delivery agent gets no unit. mentions needs unit.
+    handoff_id: the pending handoff to serve, needed when the agent has several."""
     if mentions and not unit:
         return "Error: mentions needs unit (CLI: --mentions needs --unit)"
     from core.engine.orchestration_loop import OrchestrationLoop, LoopConfig
@@ -433,7 +435,15 @@ def mas_prompt(
     agents_dir = mas_root().parent / "agents"
     assembler = PromptAssembler(agents_dir=agents_dir)
     unit_context, warnings = _unit_context(state, aid, unit, mentions)
-    prompt_text = assembler.assemble(aid, state, unit_context)
+    from core.engine import prompt_assembler
+    from core.engine.handoff_engine import HandoffEngine
+
+    try:
+        served = HandoffEngine().serving_handoff(_sm(project_id), aid, handoff_id or None)
+    except ValueError as exc:
+        return f"Error: {str(exc).replace('--handoff-id', 'handoff_id')}"
+    prompt_text = assembler.assemble(
+        aid, state, {**(unit_context or {}), prompt_assembler.SERVED_HANDOFF_KEY: served})
     try:
         from core.db import record_prompt_estimate
         record_prompt_estimate(
@@ -581,13 +591,25 @@ def mas_prompt_envelope(
         prompt_metadata=assembler.last_prompt_metadata,
     )
     if warnings:
-        envelope["warnings"] = warnings
+        envelope["warnings"] = [*envelope.get("warnings", []), *warnings]
     return _yaml(envelope)
 
 
 @mcp.tool()
-def mas_model_catalogs() -> str:
-    """List provider-neutral model catalogs after lifecycle validation."""
+def mas_model_catalogs(update: bool = False, name: str = "") -> str:
+    """List model catalogs with any age warning, or update them.
+
+    update=True refreshes the catalog `name`, or all of them, from the lists that can be
+    read. Setting a date by hand after checking the source page is for a person:
+    `mas model-catalogs --update NAME --reviewed`.
+    """
+    if update:
+        from core.engine.catalog_update import update_catalogs
+
+        code, report = update_catalogs(name or None, False)
+        return _yaml({"exit_code": code, "report": report.splitlines()})
+    if name:
+        return "Error: name goes with update=True."
     from core.engine.execution_profile_router import ExecutionProfileRouter
     from core.utils.config import load_config
 
@@ -608,8 +630,17 @@ def mas_model_catalogs() -> str:
             "provider": route.provider,
             "model": route.model,
             "family": route.family,
+            "warnings": route.warnings,
         })
     return _yaml(rows)
+
+
+@mcp.tool()
+def mas_surface_check() -> str:
+    """Compare each client surface and tier with the models that client lists (read-only)."""
+    from core.engine.surface_check import check_surfaces
+
+    return _yaml(check_surfaces())
 
 
 @mcp.tool()
@@ -1582,10 +1613,10 @@ def mas_close_preflight(project_id: str) -> str:
     sm = _get_sm(project_id)
     if not sm.exists():
         return f"Error: Project '{project_id}' not found."
-    from core.engine.lifecycle_guard import intake_close_findings
+    from core.engine.intake_checker import close_findings
     state = sm.load()
     findings = run_preflight(project_id, state, sm.project_dir, Path(get_projects_dir()))
-    findings += intake_close_findings(state, sm.project_dir)
+    findings += close_findings(state, sm.project_dir)
     if not findings:
         return "Preflight clear."
     return "\n".join(f"[{'blocks' if f.blocking else 'warn'}] {f.condition}: {f.detail}. {f.hint}"
@@ -1655,7 +1686,9 @@ def mas_close(project_id: str, force: bool = False, decision_id: str = "") -> st
     past the preflight findings and needs decision_id, a logged decision that authorises
     it. `mas_close_preflight` lists the findings without closing. The close records the
     commit, cleanliness and record-file hashes of each delivery tree (governed_paths; a
-    relative path is read from the repository root and recorded as absolute)."""
+    relative path is read from the repository root and recorded as absolute).
+    An error that says the close is incomplete means the project is closed but its
+    project_closed event is not recorded: call this again."""
     return _run_cli("close", project_id, *(["--force"] if force else []),
                     *(["--decision", decision_id] if decision_id else []))
 

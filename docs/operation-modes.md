@@ -61,7 +61,8 @@ Then:
 ```bash
 mas init quick-fix                  # lite project (3 phases) — DEFAULT
 mas init --mode=standard big-effort # standard project (9 phases, full governance)
-mas doctor                          # runtime/env diagnostics
+mas doctor                          # runtime/env diagnostics, and each surface's models
+mas model-catalogs --update         # refresh catalog dates and versions from the lists
 mas status   <project-id>           # current phase [lite], owner, pending handoffs
 mas roster                          # list all registered agents
 ```
@@ -139,6 +140,12 @@ catalog. A default route names a model family, and the receipt reports the exact
 version that ran. Reasoning state changes
 require a matching receipt. Client/operator receipts are attestations;
 autonomous provider-reported model identities are checked directly.
+
+A catalog older than its limit warns and still routes; the warning names the
+update command. OpenCode can use hosted open models with
+`--catalog opencode_zen`, and never does so by itself. `mas doctor` compares every
+surface with the models its client lists. See
+[architecture/model-routing.md](architecture/model-routing.md#manual-client-surfaces).
 
 For behaviorally disciplined work, each surface should let MAS choose the next
 agent instead of manually skipping phases: start with `mas prompt <project-id>`,

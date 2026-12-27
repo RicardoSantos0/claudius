@@ -5,7 +5,9 @@ Copied into `core.utils`. Adjusted path calculations so `ROOT`
 resolves correctly when the module lives under `mas/core/utils/`.
 """
 
+import io
 import os
+import pickle
 from pathlib import Path
 import yaml
 from dotenv import load_dotenv
@@ -25,12 +27,27 @@ def _find_root() -> Path:
     raise FileNotFoundError(f"system_config.yaml not found under {candidate}")
 
 
+# The last parse of system_config.yaml, pickled so that each caller gets its own copy.
+_parsed: tuple[bytes, bytes] | None = None
+
+
 def load_config() -> dict:
-    """Load and return the full system configuration."""
+    """Load and return the full system configuration.
+
+    `.env` is applied at every call, so a variable set or deleted since the last one
+    behaves as it always did. The file is read at every call and parsed only when
+    its bytes changed, which a size and a time stamp would not always show.
+    """
+    global _parsed
     load_dotenv(REPO_ROOT / ".env")
-    config_path = ROOT / "system_config.yaml"
-    with open(config_path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+    path = ROOT / "system_config.yaml"
+    raw = path.read_bytes()
+    cached = _parsed
+    if cached is None or cached[0] != raw:
+        stream = io.StringIO(raw.decode("utf-8"))
+        stream.name = str(path)  # a parse error names the file
+        cached = _parsed = (raw, pickle.dumps(yaml.safe_load(stream)))
+    return pickle.loads(cached[1])
 
 
 def get_master_model() -> str:

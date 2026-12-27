@@ -4,7 +4,7 @@
 
 system:
   name: "Governed Multi-Agent Delivery System"
-  version: "0.5.1"
+  version: "0.6.0"
   created_at: "2026-04-09T00:00:00Z"
   governance_mode: "strict"  # strict | permissive
 
@@ -193,6 +193,31 @@ llm:
         standard: {provider: "ollama", model: "qwen3-coder-next:latest", opencode_model: "qwen3-coder-next:latest"}
         # lfm2: small and fast, for clerical work.
         economy: {provider: "ollama", model: "lfm2:latest", opencode_model: "lfm2:latest"}
+    opencode_zen:
+      # Hosted open models, only when asked for: --surface opencode --catalog
+      # opencode_zen. No default route or fallback reaches this catalog. The prompt
+      # leaves the machine, and a key and credit are needed. Both models publish
+      # their weights and had a zero-retention statement on 2026-12-26; free Zen
+      # models are left out because some may train on the data.
+      adapter: "opencode_cli"
+      provider: "opencode"
+      opencode_provider: "opencode"
+      client_only: true  # `mas run` has no adapter for it
+      source_url: "https://opencode.ai/docs/zen"
+      models_url: "https://opencode.ai/zen/v1/models"
+      validated_at: "2026-12-26"
+      lifecycle_state: "active"
+      credential_env: "OPENCODE_API_KEY"
+      profiles:
+        reasoning:
+          provider: "opencode"
+          model: "kimi-k3"
+          fallbacks:
+            - provider: "opencode"
+              model: "minimax-m3"
+              "on": ["model_unavailable", "refusal"]
+        standard: {provider: "opencode", model: "minimax-m3"}
+        economy: {provider: "opencode", model: "minimax-m3"}
   phase_profiles:
     intake: "reasoning"
     specification: "reasoning"
@@ -210,7 +235,7 @@ llm:
     audit_persistence: "best_effort"
     catalog_lifecycle:
       enabled: true
-      max_age_days: 92
+      max_age_days: 92  # older catalogs warn; `mas model-catalogs --update` refreshes them
     risk_escalation_levels: ["high", "critical"]
     retry_escalation_threshold: 1
     critical_agents: ["reliability_engineer"]
@@ -258,10 +283,9 @@ llm:
           model: "gpt-6-luna"
           launch_args: ["--model", "{model}"]
     codex:
-      # Each tier launches a Codex profile file ~/.codex/mas-<profile>.config.toml
-      # that pins model and model_reasoning_effort, so the user's global default in
-      # ~/.codex/config.toml is left untouched. Create one file per tier.
-      # A family launches its newest version in ~/.codex/models_cache.json.
+      # The launch arguments carry the model and the reasoning effort (`-c` outranks
+      # a profile), so no file in ~/.codex is needed and the global default stays
+      # untouched. A family launches its newest version in ~/.codex/models_cache.json.
       adapter: "codex_config"
       catalog: "openai"
       enforcement_capability: "client_selectable"
@@ -270,7 +294,7 @@ llm:
           provider: "openai"
           model: "astra"
           reasoning_effort: "high"
-          launch_args: ["--profile", "mas-{profile}", "-m", "{model}"]
+          launch_args: ["-m", "{model}", "-c", "model_reasoning_effort={effort}"]
           fallbacks:
             - provider: "openai"
               model: "sol"
@@ -280,41 +304,44 @@ llm:
           provider: "openai"
           model: "sol"
           reasoning_effort: "medium"
-          launch_args: ["--profile", "mas-{profile}", "-m", "{model}"]
+          launch_args: ["-m", "{model}", "-c", "model_reasoning_effort={effort}"]
         economy:
           provider: "openai"
           model: "luna"
           reasoning_effort: "low"
-          launch_args: ["--profile", "mas-{profile}", "-m", "{model}"]
+          launch_args: ["-m", "{model}", "-c", "model_reasoning_effort={effort}"]
     antigravity:
       # Gemini runs through Google Antigravity, whose CLI `agy` replaces the Gemini
-      # CLI. Ids come from `agy models`; these are offered on every Antigravity plan
-      # (Opus 5.5 needs Google AI Ultra), so Opus 4.6 carries the reasoning tier.
-      # Gemini ids embed their thinking level; --effort applies to the Claude route.
+      # CLI. Ids come from `agy models` (2026-12-26); check your account's list and
+      # edit if it differs. The ids embed their effort level, so no --effort is
+      # passed. They are exact ids: no family covers this provider.
       adapter: "antigravity_cli"
       catalog: "gemini"
       enforcement_capability: "client_selectable"
       profiles:
         reasoning:
           provider: "google_antigravity"
-          model: "claude-opus-4-6-thinking"
+          model: "gemini-helium-high"
           reasoning_effort: "high"
-          launch_args: ["--model", "{model}", "--effort", "high"]
+          launch_args: ["--model", "{model}"]
           fallbacks:
             - provider: "google_antigravity"
-              model: "gemini-3.1-pro-high"
+              model: "gemini-4-hydrogen-high"
+              reasoning_effort: "high"
               "on": ["model_unavailable", "refusal"]
         standard:
           provider: "google_antigravity"
-          model: "gemini-3.8-flash-medium"
+          model: "gemini-helium-medium"
+          reasoning_effort: "medium"
           launch_args: ["--model", "{model}"]
         economy:
           provider: "google_antigravity"
-          model: "gemini-3.6-flash-low"
+          model: "gemini-helium-low"
+          reasoning_effort: "low"
           launch_args: ["--model", "{model}"]
     opencode:
-      # Inherits the selected catalogue and exposes `-m provider/model`. Point it at
-      # the ollama catalogue when opencode has no cloud credentials.
+      # Inherits the selected catalogue and exposes `-m provider/model`. Without cloud
+      # credentials set `catalog: "ollama"` here, MAS_OPENCODE_CATALOG or --catalog.
       adapter: "opencode_cli"
       catalog: "inherit"
       enforcement_capability: "client_selectable"

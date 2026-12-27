@@ -94,7 +94,7 @@ project memory is synchronized by `mas close`: it preserves or creates
 
 ## MVP limitations
 
-This is an early public release (`v0.5.1`). What stays stable within 0.x, and how a stable command or file format may change, is in [docs/stability.md](docs/stability.md). Known limitations, deferred to later releases:
+This is an early public release (`v0.6.0`). What stays stable within 0.x, and how a stable command or file format may change, is in [docs/stability.md](docs/stability.md). Known limitations, deferred to later releases:
 
 - **Single-node, file + SQLite state.** One machine writes a project at a time; another takes
   it over through `mas project handover` and `mas project import`. No multi-user deployment.
@@ -551,7 +551,8 @@ a new release needs no configuration change, and the receipt records the exact
 version that ran.
 
 `mas/system_config.yaml` ships interchangeable Anthropic, OpenAI, Gemini/LiteLLM
-and Ollama catalogs. Select one with `--catalog` or `MAS_MODEL_CATALOG`.
+and Ollama catalogs, and an opt-in `opencode_zen` catalog of hosted open models for
+OpenCode. Select one with `--catalog` or `MAS_MODEL_CATALOG`.
 All agent prompts use `model: inherit` and `model_profile: auto`, so the public
 roster is not pinned to any provider. Different tasks still use different models:
 role tiers in `llm.agent_overrides` keep planning roles on `reasoning` and send
@@ -569,7 +570,7 @@ ordered candidate list and `dispatch_id`.
 |---------|----------------|
 | Autonomous `mas run` | Engine-enforced provider/model route using the selected catalog |
 | Claude Code | Applies the Anthropic envelope model; reasoning is `opus` first, then its previous version |
-| Codex | Launches `--profile mas-<tier> -m <model>` with the tier's reasoning effort |
+| Codex | Launches `-m <model> -c model_reasoning_effort=<effort>`; no profile file is needed |
 | Antigravity | Launches `agy --model <id>`; replaces the Gemini CLI |
 | OpenCode | Emits the selected `-m provider/model` launch arguments |
 | Copilot / generic UI | Advisory unless the host selects and reports the actual model |
@@ -578,7 +579,9 @@ Manual selection is not execution proof. Reasoning state changes require a
 matching receipt; client/operator receipts are attestations. Autonomous calls
 check provider-reported model identity against the approved candidates.
 
-Inspect catalogs with `mas model-catalogs`, preview one or all routes with
+Inspect catalogs with `mas model-catalogs`. One older than its age limit still routes
+and warns; `mas model-catalogs --update` refreshes it. `mas doctor` compares each
+surface with the models its client lists. Preview one or all routes with
 `mas model-canary --catalog <name>` / `mas model-canary --all`, and inspect
 privacy-safe aggregates with `mas route-metrics`. Preview semantic identifier
 repairs with `mas consistency <project> --repair-preview`. Missing

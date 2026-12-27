@@ -152,8 +152,15 @@ def constrain(
     provider = str(candidate["provider"])
     model = str(candidate["model"])
 
+    # opencode names a provider by its own name, such as `google` for `litellm`.
+    providers = {provider.lower()} | {
+        str(catalog.get("provider", "")).lower()
+        for catalog in (llm.get("provider_catalogs", {}) or {}).values()
+        if catalog.get("opencode_provider") == provider
+    }
+
     def names(values: set[str]) -> set[str]:
-        return values | {value.removeprefix(f"{provider.lower()}/") for value in values}
+        return values | {value.removeprefix(f"{p}/") for value in values for p in providers}
 
     rule = candidate.get("accepts")
     if rule:
