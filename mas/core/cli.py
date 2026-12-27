@@ -406,7 +406,7 @@ class _MasGroup(click.Group):
 
 
 @click.group(cls=_MasGroup)
-@click.version_option("0.7.0", prog_name="mas")
+@click.version_option("0.7.1", prog_name="mas")
 def main():
     """Governed Multi-Agent Delivery System."""
 
@@ -2058,8 +2058,9 @@ def close(project_id: str, preflight_only: bool, force: bool, decision_id: str |
     """Finalize a project and sync its provider-neutral memory summary.
 
     The preflight (pending handoffs, old open questions, released units without
-    an approvals row, memory_routing.yaml, repair debt, and the required intake
-    fields of a project still in intake) must be clear, or
+    an approvals row, memory_routing.yaml, repair debt, acceptance criteria that
+    are missing or neither superseded nor met with evidence, and the required
+    intake fields of a project still in intake) must be clear, or
     --force --decision <id> records why it was not.
 
     For each delivery tree (governed_paths, and target_area when it is a directory)
@@ -4173,6 +4174,8 @@ def ingest(
         f"  recorded handoff {res.handoff_id} "
         f"(decisions={res.decisions} artifacts={res.artifacts})"
     )
+    if res.tasks_closed:
+        click.echo(f"  tasks completed: {', '.join(res.tasks_closed)}")
     if res.total_tokens:
         verification_status = str(
             (res.dispatch_verification or {}).get("status") or ""

@@ -131,14 +131,10 @@ with patch("dotenv.load_dotenv", return_value=None):  # still required
 Before returning your final handoff, mark each acceptance criterion as met or unmet in shared state. Do not return with all ACs still in `pending` state when tests have run.
 
 For each criterion in the sprint's acceptance criteria list:
-```python
-from mas.core.engine.shared_state_manager import SharedStateManager
-sm = SharedStateManager("<project_id>")
-sm.append("master_orchestrator", "project_definition", "acceptance_criteria",
-          {"criterion": "<criterion text>", "met": True, "evidence": "<test file:line>",
-           "verified_by": "reliability_engineer"})
+```bash
+uv run python mas/core/engine/shared_state_manager.py mark-acceptance-met --project-id <id> --criterion-id <criterion> --agent master_orchestrator --evidence "<test file:line>"
 ```
-If a criterion has no passing test, set `met: False` with a brief reason. The evaluator reads these fields directly; missing or all-pending ACs score 0 on `acceptance_criteria_pass_rate`.
+If a criterion has no passing test, run the same command with `--not-met` and a brief reason as the evidence. The evaluator reads these fields directly; missing or all-pending ACs score 0 on `acceptance_criteria_pass_rate`.
 
 ---
 
@@ -161,6 +157,8 @@ Every reply that closes a reliability round puts its result in the wire block, w
 `rechecked` lists the ids of earlier defects that you verified again after a fix, and `defects` gives their status now. A small check with nothing to report is `"verdict": "pass", "defects": []`.
 
 For a parallel round, copy `mas/templates/round_kit/` into the project and name that folder as `kit`. Never keep briefs or outputs in a session scratchpad.
+
+When a change touches existing behaviour, the first review runs the old and the new version on the same generated inputs.
 
 ## Non-Negotiables
 

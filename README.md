@@ -94,7 +94,7 @@ project memory is synchronized by `mas close`: it preserves or creates
 
 ## MVP limitations
 
-This is an early public release (`v0.7.0`). What stays stable within 0.x, and how a stable command or file format may change, is in [docs/stability.md](docs/stability.md). Known limitations, deferred to later releases:
+This is an early public release (`v0.7.1`). What stays stable within 0.x, and how a stable command or file format may change, is in [docs/stability.md](docs/stability.md). Known limitations, deferred to later releases:
 
 - **Single-node, file + SQLite state.** One machine writes a project at a time; another takes
   it over through `mas project handover` and `mas project import`. No multi-user deployment.

@@ -2,10 +2,12 @@
 
 `mas close` asks this module whether a project may close. The conditions are
 pending handoffs, open questions older than 30 days with no disposition,
-released units without an approvals row, a missing ``memory_routing.yaml`` and
-the repair debt that `mas sync` would repair. A project under SQL authority is
-refused on every condition; a YAML-authority project is refused only for pending
-handoffs and warned about the rest, as for repair debt before (T06).
+released units without an approvals row, a missing ``memory_routing.yaml``, the
+repair debt that `mas sync` would repair and acceptance criteria that are
+missing, or neither superseded nor met with evidence. A project under SQL
+authority is refused on every condition; a YAML-authority project is refused
+only for pending handoffs and warned about the rest, as for repair debt before
+(T06).
 """
 from __future__ import annotations
 
@@ -16,6 +18,8 @@ from pathlib import Path
 import yaml
 
 from core.engine.handoff_engine import _emit
+from core.engine.metrics_engine import criterion_status
+from core.engine.shared_state_manager import _acceptance_label
 
 STALE_QUESTION_DAYS = 30
 _QUESTION_DATES = ("raised_at", "recorded_at", "raised", "created_at", "date")
@@ -105,6 +109,63 @@ def _memory_routing_problem(project_dir: Path) -> str | None:
     return None
 
 
+def _open_reason(entry) -> str | None:
+    """Why a criterion still holds the close; None when superseded or met with evidence.
+
+    A partial criterion is judged by its remainder, which passes while `met` is true (prop-008).
+    """
+    if not isinstance(entry, dict):
+        return "not marked"
+    status = criterion_status(entry)
+    if status == "superseded":
+        return None
+    if status == "partial" and entry.get("met") is not True:
+        return status
+    if status == "unmet":
+        said = str(entry.get("status") or "").strip().lower() == "unmet"
+        return "not met" if said or entry.get("met") is False else "not marked"
+    evidence = entry.get("evidence")
+    if isinstance(evidence, str):
+        evidence = evidence.strip()
+    return None if evidence else "no evidence"
+
+
+def _acceptance_finding(project_id: str, state: dict, blocking: bool) -> Finding | None:
+    definition = state.get("project_definition")
+    criteria = definition.get("acceptance_criteria") if isinstance(definition, dict) else None
+    force = "`--force --decision <id>`"
+    if not criteria:
+        return Finding(
+            "acceptance_criteria", "no acceptance criteria",
+            "Add one per success criterion, marked, with `uv run python "
+            f"mas/core/engine/shared_state_manager.py append --project-id {project_id} "
+            "--section project_definition --field acceptance_criteria --agent "
+            "master_orchestrator --value-json "
+            """'{"criterion": "<text>", "met": true, "evidence": "<text>"}'` """
+            f"(MCP: mas_state_append), or close with {force}.", blocking)
+    entries = criteria if isinstance(criteria, list) else [criteria]
+    found = []
+    for number, entry in enumerate(entries, 1):
+        reason = _open_reason(entry)
+        if reason:
+            name = _acceptance_label({"criterion": entry} if isinstance(entry, str) else entry)
+            name = " ".join(str(name or "").split()) or f"#{number}"
+            found.append(f"{name if len(name) <= 40 else name[:37] + '...'} {reason}")
+    if not found:
+        return None
+    return Finding(
+        "acceptance_criteria",
+        f"{len(found)} open acceptance criterion(s) of {len(entries)} ({'; '.join(found)})",
+        "Mark each met with evidence (`uv run python mas/core/engine/shared_state_manager.py "
+        f"mark-acceptance-met --project-id {project_id} --criterion-id <id> --agent "
+        "master_orchestrator --evidence <text>`) or retire it (`mas decide "
+        f"{project_id} --supersedes-acceptance <id>` with --value, --rationale and --source), "
+        f"or close with {force}. <id> is the entry's id, or its text up to the first ':'. "
+        "Marking settles a `partial` entry. It does not change an entry whose own status is "
+        "`unmet` (retire the entry or force), and a plain-text entry, or one with neither id nor text, takes neither way (force).",
+        blocking)
+
+
 def run_preflight(project_id: str, state: dict, project_dir: Path, projects_root: Path,
                   now: datetime | None = None) -> list[Finding]:
     """Every reason the project should not close yet; empty means it may close."""
@@ -157,6 +218,10 @@ def run_preflight(project_id: str, state: dict, project_dir: Path, projects_root
             findings.append(Finding(
                 "repair_debt", f"repair debt ({'; '.join(what)})",
                 f"Run `mas sync {project_id}` and close again.", sql))
+
+    criteria = _acceptance_finding(project_id, state, sql)
+    if criteria:
+        findings.append(criteria)
     return findings
 
 

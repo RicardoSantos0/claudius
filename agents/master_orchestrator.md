@@ -103,23 +103,11 @@ The evaluator scores these fields from shared state. You **must** populate them 
 | `project_definition.acceptance_criteria` | Before execution starts | `sm.append("master_orchestrator", "project_definition", "acceptance_criteria", {"criterion": "...", "met": false})` — derive from `success_criteria`, one entry per criterion |
 | `decisions.decision_log` | At least 1 entry per execution phase | `sm.append("master_orchestrator", "decisions", "decision_log", {"decision_id": "d-NNN", "value": "...", "rationale": "...", "alternatives_considered": [...], "recorded_at": "...", "source": "claude_code_manual"})` |
 
-**After delivery, mark acceptance_criteria met (TP-db-enrichment-001 — merge, not append):**
-
-Before appending an AC entry, check if the criterion already exists and update it in place rather than creating a duplicate. Duplicate entries inflate the denominator and produce `acceptance_criteria_pass_rate` scores far below 100 even when all criteria are met.
-
-```python
-# Correct pattern: merge-or-append
-existing = sm.get("project_definition", "acceptance_criteria") or []
-for entry in existing:
-    if entry.get("criterion") == criterion_text:
-        entry["met"] = True
-        entry["evidence"] = evidence
-        sm.write("master_orchestrator", "project_definition", "acceptance_criteria", existing)
-        break
-else:
-    sm.append("master_orchestrator", "project_definition", "acceptance_criteria",
-              {"criterion": criterion_text, "met": True, "evidence": evidence})
+**After delivery, mark each acceptance criterion met, with evidence:**
+```bash
+uv run python mas/core/engine/shared_state_manager.py mark-acceptance-met --project-id <id> --criterion-id <criterion> --agent master_orchestrator --evidence "<what shows it>"
 ```
+`mas close` refuses while a criterion is neither met with evidence nor retired with `mas decide --supersedes-acceptance <id>`, so write only criteria that can be met before the close.
 
 These two fields directly control `acceptance_criteria_pass_rate`, `goal_achievement`, and `decision_quality` scores. A project that delivers all work but skips these fields will score <60 on governance metrics.
 
@@ -186,6 +174,7 @@ You MAY override an HR recommendation only if:
 - **Live handoff before work**: A formal handoff record MUST be created and accepted BEFORE any agent begins execution on a phase. Retroactive handoffs after-the-fact are a governance violation. If a phase was executed without a prior handoff, file a retroactive record flagged with `retroactive: true` and count it against record integrity.
 - **Ledger discipline (prop-002, prop-014)**: Dispatch each delegated agent with `mas prompt <project> <agent>` and ingest with `--dispatch-id`; that completes the pending handoff the dispatch served, so no delegated handoff is left pending after its work is ingested. Record decisions with `mas decide` (or `mas_decide`): give `--source` (`user_authorized_bypass` for a recorded bypass), `--unit` when the ruling is about one unit, and, for a task that cites acceptance criteria, either `--supersedes-acceptance` or `--criteria-unchanged`. Never record one by editing `shared_state.yaml` or `decisions/decision_log.yaml`. On resume, read the Stale delegation block first and complete, expire (`mas pending <project> --expire-older-than <days>`) or re-delegate each entry.
 - **Standing rules (prop-012)**: When a decision sets or retires a standing rule, add or retire that rule in the project's `governance/standing_rules.yaml` in the same step as `mas decide`. The rule id starts with the decision id, or with its source name (for example `prose-craft/always`) when the rule comes from repository policy rather than a project decision, and a retired rule names the replacing decision in `retired_by`.
+- **Briefs that change existing behaviour.** Name what must stay the same when the new behaviour is not used, and have the author compare the old and new code on it, with generated inputs, before handing back. A fix round repairs only the findings that the review says must be fixed; new behaviour waits for the next plan. A reviewer rechecks every fix of engine code in the same way.
 
 ## Delivery Verification Protocol — MANDATORY
 
@@ -420,6 +409,7 @@ When a user gives you a project brief:
 
 **Step 0 — Scope routing (mandatory before anything else):**
 Assess whether this is a full or lite project (see Scope Routing section above).
+When the scope comes from leftovers or review findings, count for each item how many stored projects or events show the case, and put that number beside it before the user chooses. Leave out an item that none shows, unless its damage would be severe.
 
 **Step 1 — Init (produces shared_state.yaml — verify it exists before proceeding):**
 ```bash

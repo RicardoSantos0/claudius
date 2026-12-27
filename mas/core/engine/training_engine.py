@@ -97,7 +97,7 @@ SYSTEMIC_MIN_REPORTS = 2   # need this many reports showing same issue
 # backlog noise (prop-008-003 from proj-YYYYMMDD-NNN).
 NON_ACTIONABLE_FINDINGS = frozenset({
     "bottlenecks", "drift_detected", "pattern_issues", "total_violations",
-    "patterns", "metrics", "summary", "counts",
+    "patterns", "metrics", "summary", "counts", "blocking_findings",
 })
 
 PROPOSAL_STATUSES = {"pending", "approved", "rejected", "applied", "deferred"}

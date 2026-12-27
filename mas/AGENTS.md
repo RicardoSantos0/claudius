@@ -151,7 +151,7 @@ mas release-check <project-id> --unit <id> --commit <sha> [--decision <id>]  # R
 mas consistency <project-id> [--json]  # Store drift check; exits 1 on a finding above low severity
 mas state import --from-yaml [<project-id>|--all] [--dry-run]  # Move YAML-authority projects into SQL after an online backup (MCP: mas_state_import)
 mas sync [<project-id>] [--dry-run]    # Repair: add missing events, re-render hand-edited files of a migrated project; skips a project another machine owns (MCP: mas_sync)
-mas close <project-id> [--preflight-only] [--force --decision <id>]  # Refuses while pending handoffs, open questions older than 30 days, released units without an approvals row, a missing memory_routing.yaml or repair debt remain (MCP: mas_close_preflight); --force needs a logged decision and records close_forced
+mas close <project-id> [--preflight-only] [--force --decision <id>]  # Refuses while pending handoffs, open questions older than 30 days, released units without an approvals row, a missing memory_routing.yaml, repair debt, or an acceptance criterion that is missing or neither superseded nor met with evidence remain (MCP: mas_close_preflight); --force needs a logged decision and records close_forced
 mas handoff-complete <project-id> <handoff-id> (--by-handoff <id> | --decision <id>) --reason <text>  # Complete a pending handoff; never touches an accepted or completed one (MCP: mas_handoff_complete)
 mas dispatches <project-id> [--agent] [--since] [--json]  # Read-only: id, agent, phase, time, route, receipt, served and answering handoffs (MCP: mas_dispatches)
 mas decisions  <project-id> [--filter <text>]  # Print the decision log (MCP: mas_decisions with filter)
@@ -177,6 +177,9 @@ mas prompt  <project-id> [agent-id]   # Assemble agent prompt (manual surface mo
 # superseding decision. A brief that contradicts a listed decision goes back to the master. The command warns when a
 # project with units serves a delivery agent without --unit, or has no standing-rule register (MCP: mas_prompt and
 # mas_prompt_envelope with unit, mentions).
+# A reply whose wire block lists tasks_completed sets those open board tasks to completed, once the reply is
+# committed (mas ingest, mas_ingest, and dispatched agents in mas run). Completed, failed and cancelled tasks,
+# unknown ids and projects without a board are left alone; a board fault is a warning, never a failed ingest.
 # A receipt is verified against the dispatch it names. Several pending handoffs for one agent need --handoff-id.
 # While a dispatch for that agent and handoff is open in the phase, mas prompt refuses and names it; --reissue
 # (MCP: mas_prompt_envelope reissue=true) supersedes it, and a later receipt naming it is refused.
@@ -251,11 +254,12 @@ steps to keep evaluation metrics meaningful:
   drops a refused decision. When `--supersedes-acceptance` names none of the criteria the
   related tasks cite, or the task board cannot be read, the decision is recorded with a warning.
 
-**After delivery — mark acceptance criteria met:**
-  ```python
-  sm.append("master_orchestrator", "project_definition", "acceptance_criteria",
-            {"criterion": "...", "met": True, "evidence": "..."})
-  ```
+**After delivery, mark each acceptance criterion met, with evidence:**
+```bash
+uv run python mas/core/engine/shared_state_manager.py mark-acceptance-met --project-id <id> --criterion-id <criterion> --agent master_orchestrator --evidence "<what shows it>"
+```
+`<criterion>` is its id, or its text up to the first colon. `mas close` refuses while a criterion is neither met with
+evidence nor retired with `mas decide --supersedes-acceptance <id>`, so write only criteria that can be met before the close.
 
 **For `global_graph_contribution`:** After closing a project, key facts (architecture decisions, agent performance patterns, lessons learned) persist to the SQL event store (`mas/data/episodic.db`) and the SQLite `agent_graph` tables read by `prompt_assembler._graph_context()`. (The legacy `graph_memory.py` YAML writer was removed — req-005 / decision d-003.)
 
@@ -368,8 +372,8 @@ Each entry of a stored HR plan has an id, `plan_entry`. A master delegation name
 leaves only when a handoff from the master that names it is accepted or completed, or when a master decision
 carries `withdraw:<plan_entry id>` in `related_to`. A pending, rejected or expired handoff removes nothing.
 In `mas run`, a delegation that names no entry gets suggested parameters only from the plan HR returned in that
-run; a named entry brings its own. No override is logged for a named entry that is open and planned for the
-agent it is given to; every other delegation is checked against that run's plan only.
+run; a named entry brings its own. No override is logged for a named entry that is open, `ready` and planned
+for the agent it is given to; every other delegation is checked against that run's plan only.
 
 ### Checkpoint notes, snapshots, trust review and owners (release 3)
 
@@ -433,7 +437,9 @@ preflight and `--force --decision` rule as `mas close`). The MCP server records
 a fingerprint of `mas/core/**/*.py` at start and refuses every tool, naming the
 changed files and 'Restart mas-server', when the core on disk differs from what
 it loaded; restart `mas-server` after any engine change, and develop engine
-changes in a worktree, not the tree that serves live projects.
+changes in a worktree, not the tree that serves live projects. Build that worktree with the
+Python version of the live environment (`uv sync --python <version> --all-extras`), because
+`uv` otherwise picks the newest one installed and the tests then miss faults of the live version.
 
 `mas doctor` and `mas_surface_check` compare each surface and tier with the models
 its client lists. `MAS_SURFACE_CHECK=off` removes the lines from `mas doctor`.

@@ -1263,6 +1263,15 @@ class OrchestrationLoop:
             gaps  = [e for e in parsed.deployment_plan if e.get("status") == "gap_certified"]
             print(f"  [deploy_plan] {len(ready)} ready, {len(gaps)} gap_certified")
 
+        from core.engine.task_board import close_reported_tasks
+
+        warnings: list[str] = []
+        close_reported_tasks(self.config.project_id,
+                             (getattr(parsed, "raw_wire", None) or {}).get("tasks_completed"),
+                             warnings, sm.projects_root)
+        for warning in warnings:
+            print(f"  [task_warn] {warning}")
+
     # ------------------------------------------------------------------
     # Consultation
     # ------------------------------------------------------------------
@@ -1946,11 +1955,12 @@ class OrchestrationLoop:
         return entries
 
     def _names_open_entry(self, entry: dict | None, agent_id: str, state: dict) -> bool:
-        """True when the delegation follows the stored plan: it names an open entry that HR
-        planned for this agent, so it overrides nothing."""
+        """True when the delegation follows the stored plan: it names an open, `ready` entry
+        that HR planned for this agent, so it overrides nothing."""
         from core.engine.prompt_assembler import PLAN_ENTRY, open_entries, plan_agent
 
         return (entry is not None
+                and entry.get("status") == "ready"
                 and plan_agent(entry) == (normalize_agent_id(agent_id) or agent_id)
                 and any(e[PLAN_ENTRY] == entry[PLAN_ENTRY] for e in open_entries(state)))
 

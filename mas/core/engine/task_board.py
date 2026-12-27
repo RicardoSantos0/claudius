@@ -336,6 +336,36 @@ def _decision_record(state: dict | None, project_dir: Path, decision_id: str) ->
     return None
 
 
+def close_reported_tasks(project_id: str, reported, warnings: list[str],
+                         projects_root: Path | None = None) -> list[str]:
+    """Set the open tasks that a committed reply lists in `tasks_completed` to completed.
+
+    Returns the ids closed. It never raises, because the reply is already recorded: a fault
+    of the board becomes a warning. A project without a board file stays without one.
+    """
+    if isinstance(reported, str):
+        reported = [reported]
+    wanted = {t for t in reported if isinstance(t, str)} if isinstance(reported, list) else set()
+    closed: list[str] = []
+    if not wanted:
+        return closed
+    try:
+        board = TaskBoard(project_id, projects_root=projects_root)
+        if not board.board_path.exists():  # reading an absent board would create one
+            return closed
+        rows: dict = {}
+        for task in board.list_tasks():
+            rows.setdefault(task.get("task_id"), task)  # update_status changes the first row
+        for task_id, task in rows.items():
+            if (task_id in wanted and task.get("status") not in ("completed", "failed", "cancelled")
+                    and board.update_status(task_id, "completed")):
+                closed.append(task_id)
+    except Exception as exc:
+        warnings.append("tasks_completed was not fully applied to the task board: "
+                        + " ".join(str(exc).split()))
+    return closed
+
+
 # ---------------------------------------------------------------------------
 # TaskBoard
 # ---------------------------------------------------------------------------

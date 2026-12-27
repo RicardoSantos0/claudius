@@ -45,6 +45,7 @@ class IngestResult:
     knowledge_request: dict | None = None
     dispatch_verification: dict = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    tasks_closed: list[str] = field(default_factory=list)  # from the reply's tasks_completed
 
 
 _ALL_EVENTS = 10_000_000  # a named dispatch or a replay hides nowhere: search every event
@@ -807,6 +808,11 @@ def apply_ingest(
             "unchanged (nothing of the reply was written and the dispatch is still "
             f"open, so ingest it again): {exc}"
         ) from exc
+
+    from core.engine.task_board import close_reported_tasks
+
+    result.tasks_closed = close_reported_tasks(
+        project_id, parsed.raw_wire.get("tasks_completed"), warnings, sm.projects_root)
 
     delegating = parsed.next_action == "delegate" and parsed.next_agent
     entry_id: dict = {}

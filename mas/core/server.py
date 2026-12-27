@@ -1625,6 +1625,7 @@ def mas_release_check(project_id: str, unit_id: str, commit: str, decision_id: s
 def mas_close_preflight(project_id: str) -> str:
     """Read-only: list what blocks `mas close` (pending handoffs, open questions older than
     30 days, released units without an approvals row, memory_routing.yaml, repair debt,
+    acceptance criteria that are missing or neither superseded nor met with evidence,
     missing intake fields of a project still in intake).
     CLI twin: `mas close --preflight-only`."""
     from pathlib import Path
