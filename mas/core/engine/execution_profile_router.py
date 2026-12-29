@@ -72,6 +72,8 @@ class RouteSelection:
     model_source: str = "configured"
     # Absent from selections stored before release 6.
     warnings: list[str] = field(default_factory=list)
+    # What to launch with if the client refuses the effort in `launch_args`.
+    launch_args_replacement: str | None = None
 
     @property
     def family(self) -> str | None:
@@ -80,7 +82,10 @@ class RouteSelection:
         return (selected.get("accepts") or {}).get("family")
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if not self.launch_args_replacement:  # most surfaces have none: no key
+            del data["launch_args_replacement"]
+        return data
 
 
 class ExecutionProfileRouter:
@@ -423,6 +428,7 @@ class ExecutionProfileRouter:
         if surface_name == "opencode" and (selected_index or not launch_args):
             selector = model if "/" in model else f"{provider}/{model}"
             launch_args = ["-m", selector]
+        replacement = profile_target.get("launch_args_replacement") if profile_target else None
         selection_status = (
             "selected_primary" if selected_index == 0 else "selected_fallback"
         )
@@ -456,6 +462,10 @@ class ExecutionProfileRouter:
             legacy_fallback=legacy_fallback,
             model_source=str(selected.get("model_source") or "configured"),
             warnings=notes,
+            launch_args_replacement=(
+                str(replacement).format(effort=reasoning_effort)
+                if replacement and reasoning_effort else None
+            ),
         )
 
     def build_manual_envelope(
@@ -536,6 +546,8 @@ class ExecutionProfileRouter:
         }
         if selection.warnings:
             envelope["warnings"] = list(selection.warnings)
+        if selection.launch_args_replacement:
+            envelope["enforcement"]["launch_args_replacement"] = selection.launch_args_replacement
         if selection.surface == "claude":
             self._state_agent_tool_limit(envelope["enforcement"], selection, approved)
         if prompt_metadata:

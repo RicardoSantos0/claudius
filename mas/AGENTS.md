@@ -297,6 +297,8 @@ intake → specification → planning → capability_discovery → execution
 
 Each phase transition requires the current phase's artifact contract to pass.
 Standard-mode execution additionally requires a populated canonical task board.
+Change `task_board.yaml` through the engine: it takes a lock per board, which an edit by hand does
+not. The lock covers one user on one machine.
 When `mas ingest` applies a valid transition, it snapshots the departing phase,
 updates `workflow.completed_phases`, and records one typed `phase_transition`
 event. Do not duplicate these mutations by hand. Every engine write that changes
@@ -491,10 +493,11 @@ Prompt assembly chooses memory by the dispatch: the serving handoff, its unit an
 scope. Decisions come first, then close summaries and routed lessons of the project family,
 then earlier handoffs, within about 1,200 tokens; housekeeping events are never injected, and
 consultants and the inquirer get no task memory.
-Decisions the task names come first; the rest are taken in turn from the unit, the text match
-and the rules in scope. A dispatch with no task text, or with a text that the engine wrote and
-that names no work (a delegation record, an ingest record or a parallel dispatch), is searched
-by the project goal and takes the newest decisions in turn as well. Standing rules (`governance/standing_rules.yaml`,
+Decisions the task names come first. In a log of at most 25 standing decisions the newest follow.
+In a longer log the rest are taken in turn from the unit, the text match and the rules in scope,
+and a dispatch with no task text, or with a text that the engine wrote and that names no work (a
+delegation record, an ingest record or a parallel dispatch), is searched by the project goal and
+takes the newest decisions in turn as well. Standing rules (`governance/standing_rules.yaml`,
 still the edited source) and the lessons routed at close (`memory_routing.yaml`) are indexed as
 events when a prompt is assembled and at close, so the MCP tool `mas_query` finds a rule by its
 decision id. Assembling a prompt can therefore write those index events.

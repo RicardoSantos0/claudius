@@ -4,7 +4,7 @@
 
 system:
   name: "Governed Multi-Agent Delivery System"
-  version: "0.7.1"
+  version: "0.8.0"
   created_at: "2026-04-09T00:00:00Z"
   governance_mode: "strict"  # strict | permissive
 
@@ -286,6 +286,7 @@ llm:
       # The launch arguments carry the model and the reasoning effort (`-c` outranks
       # a profile), so no file in ~/.codex is needed and the global default stays
       # untouched. A family launches its newest version in ~/.codex/models_cache.json.
+      # Older clients refuse `--effort`, so it is only named, for the day one refuses `-c`.
       adapter: "codex_config"
       catalog: "openai"
       enforcement_capability: "client_selectable"
@@ -295,6 +296,7 @@ llm:
           model: "astra"
           reasoning_effort: "high"
           launch_args: ["-m", "{model}", "-c", "model_reasoning_effort={effort}"]
+          launch_args_replacement: "--effort {effort} in place of -c model_reasoning_effort={effort}"
           fallbacks:
             - provider: "openai"
               model: "sol"
@@ -305,11 +307,13 @@ llm:
           model: "sol"
           reasoning_effort: "medium"
           launch_args: ["-m", "{model}", "-c", "model_reasoning_effort={effort}"]
+          launch_args_replacement: "--effort {effort} in place of -c model_reasoning_effort={effort}"
         economy:
           provider: "openai"
           model: "luna"
           reasoning_effort: "low"
           launch_args: ["-m", "{model}", "-c", "model_reasoning_effort={effort}"]
+          launch_args_replacement: "--effort {effort} in place of -c model_reasoning_effort={effort}"
     antigravity:
       # Gemini runs through Google Antigravity, whose CLI `agy` replaces the Gemini
       # CLI. Ids come from `agy models` (2026-12-26); check your account's list and

@@ -252,15 +252,17 @@ Each client surface has a route for the three tiers:
 | Surface | Reasoning | Standard | Economy | Launched as |
 |---|---|---|---|---|
 | Claude Code | `opus` → previous `opus` | `sonnet` | `haiku` | Agent tool `model` |
-| Codex | `astra` → `sol`, high effort | `sol`, medium | `luna`, low | `-m <model> -c model_reasoning_effort=<effort>` |
+| Codex | `astra` → `sol`, high effort | `sol`, medium | `luna`, low | `-m <model> -c model_reasoning_effort=<effort>` (replacement: `--effort <effort>`) |
 | GitHub Copilot | `claude-sonnet-5.5` → `claude-sonnet-5` | `gemini-3.8-flash` | `gpt-6-luna` | `--model <model>` |
 | Antigravity | `gemini-helium-high` → `gemini-4-hydrogen-high` | `gemini-helium-medium` | `gemini-helium-low` | `agy --model <model>` |
 | OpenCode | Ollama catalog | Ollama catalog | Ollama catalog | `-m provider/model` |
 | Local | Ollama catalog | Ollama catalog | Ollama catalog | OpenAI-compatible endpoint |
 
 Codex needs no file in `~/.codex`: a `-c` value outranks a profile, and the global
-default stays as it is. Antigravity replaces the Gemini CLI; its ids are exact and
-carry their effort level. Copilot selectors are its own dotted ids, and Copilot
+default stays as it is. The route also states `launch_args_replacement`, which names
+`--effort <effort>` for the day a client refuses `-c model_reasoning_effort`; clients
+older than that argument refuse it, so it is not launched. Antigravity replaces the
+Gemini CLI; its ids are exact and carry their effort level. Copilot selectors are its own dotted ids, and Copilot
 silently substitutes another model for an unknown `--model`; it stays advisory
 unless its active host can select and report a model. A fallback renders the launch
 arguments again, so a client is never launched with the primary that was just

@@ -7,6 +7,9 @@ Backed by two files in the project's execution/ directory:
   projects/{project_id}/execution/task_board.yaml   — task + milestone data
   projects/{project_id}/execution/execution_plan.yaml — compiled plan snapshot
 
+Every change of task_board.yaml is one read, change and atomic replace under a lock per
+board, shared by processes and threads. Readers take no lock.
+
 Task statuses:     planned → assigned → in_progress → (completed | blocked | failed)
 Milestone statuses: pending → in_progress → (completed | blocked)
 Effort tiers:       trivial | small | medium | large | extra-large
@@ -32,15 +35,30 @@ Usage as CLI:
 """
 
 import sys
+import io
 import json
 import argparse
 import copy
+import functools
+import hashlib
+import os
+import random
 import re
+import threading
+import time
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 import yaml
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 
 from core.paths import mas_root
 ROOT = mas_root()
@@ -51,18 +69,143 @@ VALID_EFFORT_TIERS = {"trivial", "small", "medium", "large", "extra-large"}
 UNIT_STAGES = ("authoring", "reliability_review", "instructor_review", "approved", "released")
 TEMPLATE_READY_STAGES = ("approved", "released")
 OVER_EFFORT_MULTIPLIER = 2   # flag if actual > 2x typical of effort tier
+LOCK_WAIT_SECONDS = 30       # longest wait for the lock of a board
+REPLACE_WAIT_SECONDS = 5     # longest retry while another process has the board open
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# ---------------------------------------------------------------------------
+# One writer at a time, whole files only
+# ---------------------------------------------------------------------------
+
+_held = threading.local()  # the locks this thread holds, so that a nested call passes
+
+
+def _lock_file(board_path: Path) -> Path:
+    """The lock of a board: in a folder of this machine, outside the project.
+
+    The folder does not follow TEMP or TMPDIR, which differ between the processes of one
+    user. Only the folder of the board is resolved: resolving the file while it is being
+    replaced can return the name of the file that is going away.
+    """
+    board = os.path.normcase(os.path.join(os.path.realpath(board_path.parent), board_path.name))
+    if os.name == "nt":
+        folder = Path.home() / "AppData" / "Local" / "Temp" / "mas-board-locks"
+    else:
+        folder = Path("/tmp") / f"mas-board-locks-{os.getuid()}"
+    return folder / (hashlib.sha256(board.encode("utf-8", "surrogatepass")).hexdigest()[:32] + ".lock")
+
+
+def _try_lock(fd: int) -> None:
+    """Take the lock or raise OSError at once. The system frees it when the process ends."""
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+
+def _unlock(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    else:
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+@contextmanager
+def _board_lock(board_path: Path):
+    """Hold the lock of one board; raises TimeoutError after LOCK_WAIT_SECONDS."""
+    path = _lock_file(board_path)
+    held = _held.__dict__.setdefault("paths", set())
+    if path in held:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+    try:
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while True:
+            try:
+                _try_lock(fd)
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"task board {board_path} stayed locked by another writer for "
+                        f"{LOCK_WAIT_SECONDS} s (lock file {path})"
+                    ) from exc
+                time.sleep(random.uniform(0.005, 0.02))
+        held.add(path)
+        try:
+            yield
+        finally:
+            held.discard(path)
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def _changes_board(method):
+    """Run a method's read, change and save under the lock of its board."""
+    @functools.wraps(method)
+    def locked(self, *args, **kwargs):
+        with _board_lock(self.board_path):
+            return method(self, *args, **kwargs)
+    return locked
+
+
+def _retry_denied(action):
+    """Windows refuses to open or replace a file for a moment while another process uses it."""
+    deadline = time.monotonic() + REPLACE_WAIT_SECONDS
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(random.uniform(0.002, 0.01))
+
+
+def _read_yaml(path: Path):
+    """Parse a board after closing it, so that a reader holds it open as briefly as it can."""
+    def read():
+        with open(path, encoding="utf-8") as f:
+            text = io.StringIO(f.read())
+            text.name = f.name  # parse errors name the file
+        return text
+
+    return yaml.safe_load(_retry_denied(read))
+
+
+def _replace_yaml(path: Path, data: dict) -> None:
+    """Write beside `path` and rename over it; a failure leaves the old file whole."""
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        mode = path.stat().st_mode if path.exists() else None
+        if mode is not None and not os.access(path, os.W_OK):  # a rename would not ask
+            raise PermissionError(13, "Permission denied", str(path))
+        try:
+            with open(tmp, "x", encoding="utf-8") as f:
+                if mode is not None and os.name != "nt":
+                    os.chmod(tmp, mode & 0o7777)
+                yaml.dump(data, f, default_flow_style=False,
+                          allow_unicode=True, sort_keys=False)
+            _retry_denied(lambda: os.replace(tmp, path))
+        except OSError as exc:
+            if exc.filename is None:
+                raise
+            raise type(exc)(exc.errno, exc.strerror, str(path)) from exc  # not the temporary name
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def load_units(board_path: Path) -> list:
     """Read the unit rows from a task_board.yaml without creating or syncing it."""
     if not board_path.exists():
         return []
-    with open(board_path, encoding="utf-8") as f:
-        return (yaml.safe_load(f) or {}).get("units", []) or []
+    return (_read_yaml(board_path) or {}).get("units", []) or []
 
 
 def format_unit_table(units: list) -> list[str]:
@@ -353,13 +496,14 @@ def close_reported_tasks(project_id: str, reported, warnings: list[str],
         board = TaskBoard(project_id, projects_root=projects_root)
         if not board.board_path.exists():  # reading an absent board would create one
             return closed
-        rows: dict = {}
-        for task in board.list_tasks():
-            rows.setdefault(task.get("task_id"), task)  # update_status changes the first row
-        for task_id, task in rows.items():
-            if (task_id in wanted and task.get("status") not in ("completed", "failed", "cancelled")
-                    and board.update_status(task_id, "completed")):
-                closed.append(task_id)
+        with board._one_save(closed):
+            rows: dict = {}
+            for task in board.list_tasks():
+                rows.setdefault(task.get("task_id"), task)  # update_status changes the first row
+            for task_id, task in rows.items():
+                if (task_id in wanted and task.get("status") not in ("completed", "failed", "cancelled")
+                        and board.update_status(task_id, "completed")):
+                    closed.append(task_id)
     except Exception as exc:
         warnings.append("tasks_completed was not fully applied to the task board: "
                         + " ".join(str(exc).split()))
@@ -386,6 +530,7 @@ class TaskBoard:
         self.execution_dir = resolve_project_dir(project_id, projects_root=projects_root) / "execution"
         self.board_path = self.execution_dir / "task_board.yaml"
         self.plan_path = self.execution_dir / "execution_plan.yaml"
+        self._batch: Optional[dict] = None  # the board in memory inside _one_save
 
     # ------------------------------------------------------------------
     # Loading and saving
@@ -397,13 +542,15 @@ class TaskBoard:
     def _load(self) -> dict:
         """Load task board from disk. If absent but an execution_plan.yaml exists
         (in execution/ or the sibling planning/), auto-sync from it."""
+        if self._batch is not None:
+            return copy.deepcopy(self._batch)  # a call that fails halfway changes nothing
         if not self.board_path.exists():
-            if self._find_plan_path() is not None:
-                self.sync_from_execution_plan()
-            else:
+            if self._find_plan_path() is None:
                 return {"tasks": [], "milestones": []}
-        with open(self.board_path, encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+            with _board_lock(self.board_path):
+                if not self.board_path.exists():  # another writer may have made it meanwhile
+                    self.sync_from_execution_plan()
+        data = _read_yaml(self.board_path) or {}
         data.setdefault("tasks", [])
         data.setdefault("milestones", [])
         return data
@@ -461,6 +608,7 @@ class TaskBoard:
         out.setdefault("status", "planned")
         return out
 
+    @_changes_board
     def sync_from_execution_plan(self) -> int:
         """
         Populate task_board.yaml from an execution_plan.yaml found in execution/
@@ -494,8 +642,7 @@ class TaskBoard:
 
         existing = {"tasks": [], "milestones": []}
         if self.board_path.exists():
-            with open(self.board_path, encoding="utf-8") as f:
-                existing = yaml.safe_load(f) or existing
+            existing = _read_yaml(self.board_path) or existing
             existing.setdefault("tasks", [])
             existing.setdefault("milestones", [])
 
@@ -525,17 +672,35 @@ class TaskBoard:
                 existing["tasks"].append(task)
                 added += 1
 
-        self._ensure_dir()
-        with open(self.board_path, "w", encoding="utf-8") as f:
-            yaml.dump(existing, f, default_flow_style=False,
-                      allow_unicode=True, sort_keys=False)
+        self._save(existing)
         return added
 
     def _save(self, data: dict) -> None:
+        if self._batch is not None:
+            self._batch = data
+            return
         self._ensure_dir()
-        with open(self.board_path, "w", encoding="utf-8") as f:
-            yaml.dump(data, f, default_flow_style=False,
-                      allow_unicode=True, sort_keys=False)
+        _replace_yaml(self.board_path, data)
+
+    @contextmanager
+    def _one_save(self, changed: list):
+        """The calls inside share one read of the board and one save, under one lock.
+
+        The caller notes each change in `changed`; nothing noted means nothing is written.
+        If the save fails, `changed` is emptied, because none of it happened.
+        """
+        with _board_lock(self.board_path):
+            self._batch = self._load()
+            try:
+                yield
+            finally:
+                data, self._batch = self._batch, None
+                if changed:
+                    try:
+                        self._save(data)
+                    except BaseException:
+                        changed.clear()
+                        raise
 
     # ------------------------------------------------------------------
     # ID generation
@@ -553,6 +718,7 @@ class TaskBoard:
     # Milestones
     # ------------------------------------------------------------------
 
+    @_changes_board
     def create_milestone(self, milestone_data: dict) -> str:
         """
         Create a milestone. Required: name, completion_criteria.
@@ -679,6 +845,7 @@ class TaskBoard:
             "stage_history": [],
         }
 
+    @_changes_board
     def create_unit(self, unit_data: dict) -> str:
         """Add a delivery unit at stage authoring. At most one unit is the template."""
         unit = self._new_unit(unit_data)
@@ -692,6 +859,7 @@ class TaskBoard:
         self._save(data)
         return unit["unit_id"]
 
+    @_changes_board
     def set_unit_stage(self, unit_id: str, stage: str, decision_id: str) -> None:
         """Move a unit to a stage; the decision id of the change is required."""
         if stage not in UNIT_STAGES:
@@ -750,6 +918,7 @@ class TaskBoard:
             raise ValueError(f"Unit not found: {unit_id}")
         return unit
 
+    @_changes_board
     def add_finding(self, unit_id: str, finding_id: str, file: str, text: str) -> None:
         """Open a finding on a unit: an id, the file it concerns and one line."""
         if not (finding_id and finding_id.strip() and file.strip() and text.strip()):
@@ -764,6 +933,7 @@ class TaskBoard:
         findings.append({"id": finding_id.strip(), "file": file.strip(), "text": text.strip()})
         self._save(data)
 
+    @_changes_board
     def close_finding(self, unit_id: str, finding_id: str, decision_id: str) -> None:
         """Close an open finding; the decision id of the closure is required."""
         if not decision_id:
@@ -784,6 +954,7 @@ class TaskBoard:
         )
         self._save(data)
 
+    @_changes_board
     def set_reviewed_commit(self, unit_id: str, sha: str) -> None:
         """Record the commit the unit's review covered; a hex sha of 7 to 64 characters."""
         sha = (sha or "").strip()
@@ -797,6 +968,7 @@ class TaskBoard:
     # Tasks
     # ------------------------------------------------------------------
 
+    @_changes_board
     def create_task(self, task_data: dict) -> str:
         """
         Add a task to the board.
@@ -859,6 +1031,7 @@ class TaskBoard:
         data = self._load()
         return next((t for t in data["tasks"] if t["task_id"] == task_id), None)
 
+    @_changes_board
     def update_status(
         self,
         task_id: str,
@@ -918,6 +1091,7 @@ class TaskBoard:
         self._save(data)
         return True
 
+    @_changes_board
     def assign_task(self, task_id: str, agent_id: str, decision_id: Optional[str] = None) -> bool:
         """Assign a task to an agent and set status to 'assigned'."""
         data = self._load()

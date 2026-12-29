@@ -16,7 +16,7 @@ import json
 import logging
 import re
 import sqlite3
-from itertools import zip_longest
+from itertools import islice, zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -578,6 +578,8 @@ def query(
 # ---------------------------------------------------------------------------
 
 MEMORY_TOKENS = 1200
+# A log of at most this many standing decisions is not ranked: named first, then the newest.
+UNRANKED_LOG_DECISIONS = 25
 # Running ceilings of the three tiers: decisions, close summaries and lessons, handoffs.
 # A tier that does not fill its share leaves the rest to the next one.
 _TIER_CEILINGS = (900, 1050, MEMORY_TOKENS)
@@ -611,8 +613,9 @@ def _decision_lines(log: list, task: str, unit_terms: list[str], rule_ids: list[
                     query: list[str], shown: str, recent: bool = False):
     """One line per standing decision the dispatch calls for, most wanted first: those the
     task names, then in turn the next of those naming the unit, those matching the task, the
-    newest when `recent`, and those that set a rule in scope. A superseded one, or one `shown`
-    already lists, is left out."""
+    newest when `recent`, and those that set a rule in scope. In a log of at most
+    UNRANKED_LOG_DECISIONS standing decisions, the named ones are followed by the newest
+    instead. A superseded one, or one `shown` already lists, is left out."""
     from core.engine.standing_rules import best_matches
 
     records = [r for r in log if isinstance(r, dict) and _decision_field(r, "decision_id")]
@@ -628,8 +631,11 @@ def _decision_lines(log: list, task: str, unit_terms: list[str], rule_ids: list[
     setting = {m.group(1) for r in rule_ids if (m := re.match(r"(d-[\w-]+)(?=/|$)", r))}
     of_rules = [i for i in newest if ids[i] in setting]
     turns = zip_longest(of_unit, best_matches(texts, query), newest if recent else [], of_rules)
+    standing = (i for i in newest if not _superseding_id(records, i))
+    short = len(list(islice(standing, UNRANKED_LOG_DECISIONS + 1))) <= UNRANKED_LOG_DECISIONS
+    rest = newest if short else (i for turn in turns for i in turn)
 
-    for index in dict.fromkeys([*named, *(i for turn in turns for i in turn)]):
+    for index in dict.fromkeys([*named, *rest]):
         if index is None or f"- {ids[index]} (" in shown or _superseding_id(records, index):
             continue
         record = records[index]

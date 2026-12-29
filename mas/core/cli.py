@@ -346,6 +346,8 @@ def _emit_prompt(project_id: str, agent_id: str, assembled: str, selection=None,
             hints.append(f"reasoning_effort={selection.reasoning_effort}")
         if selection.launch_args:
             hints.append("launch=" + " ".join(selection.launch_args))
+        if selection.launch_args_replacement:
+            hints.append(f"launch_args_replacement={selection.launch_args_replacement}")
         if hints:
             header += "\n# Route hint: " + " | ".join(hints)
         approved = [c for c in selection.candidates if not c.get("excluded")]
@@ -406,7 +408,7 @@ class _MasGroup(click.Group):
 
 
 @click.group(cls=_MasGroup)
-@click.version_option("0.7.1", prog_name="mas")
+@click.version_option("0.8.0", prog_name="mas")
 def main():
     """Governed Multi-Agent Delivery System."""
 

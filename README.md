@@ -94,14 +94,15 @@ project memory is synchronized by `mas close`: it preserves or creates
 
 ## MVP limitations
 
-This is an early public release (`v0.7.1`). What stays stable within 0.x, and how a stable command or file format may change, is in [docs/stability.md](docs/stability.md). Known limitations, deferred to later releases:
+This is an early public release (`v0.8.0`). What stays stable within 0.x, and how a stable command or file format may change, is in [docs/stability.md](docs/stability.md). Known limitations, deferred to later releases:
 
 - **Single-node, file + SQLite state.** One machine writes a project at a time; another takes
   it over through `mas project handover` and `mas project import`. No multi-user deployment.
 - **PostgreSQL is untested live.** The adapter passes contract tests only.
 - **Memory by task recalls about half of what a person would brief.** On ten past handoffs it
   carried 42 of 73 hand-briefed decisions. On 21 later handoffs, simply taking the newest
-  decisions did slightly better (43 of 53 against 39), so the ranking is due for work; a brief
+  decisions did slightly better (43 of 53 against 39), so a project with at most 25
+  standing decisions now gets the newest ones instead of a ranking. In a larger project a brief
   should still name the rulings it depends on.
 - **No distributed tracing, dead-letter queues, or circuit breakers.** Resilience is
   basic (checkpoints + resume).

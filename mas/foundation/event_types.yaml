@@ -14,6 +14,7 @@ event_types:
     - project_reopened
     - stop_reason
     - policy_block
+    - dispatch_fallback
 
   skills:
     - skill_recommended
@@ -58,3 +59,4 @@ event_types:
     - spawn_requested
     - spawn_approved
     - spawn_rejected
+    - dispatch_receipt
